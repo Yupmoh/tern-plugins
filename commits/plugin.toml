@@ -1,0 +1,12 @@
+schema = 1
+id = "commits"
+name = "Commits"
+version = "0.1.0"
+description = "Every repository under a folder in one commit list: nested repos and submodules, newest first, with what is not pulled or not pushed yet."
+icon = "git-commit"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "log"
+title = "Commits"

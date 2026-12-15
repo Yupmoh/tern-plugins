@@ -12,15 +12,15 @@
 
 local ui = tern.ui
 
--- The repositories shown, unless the launch arguments or kv `repos` (a list of "owner/name") say otherwise.
-local DEFAULT_REPOS = {
-	"In-Spades/Raptor.Client",
-	"In-Spades/Raptor.Server",
-	"In-Spades/Raptor.Database",
-	"In-Spades/Vally",
-}
-local TICK_MS = 10 * 1000
+-- Settings, kept in kv and changed with the palette's "CI settings": `repos` is a list of "owner/name" (none: every
+-- GitHub repository under the tab's folder that has workflow runs), `interval` the seconds between polls of a
+-- repository with something running (default 10), and `notify` false stops the toasts for finished runs.
+local DEFAULT_INTERVAL_S = 10
 local IDLE_S = 60
+-- How often the repositories under the tab's folder are looked for again, in seconds.
+local SCAN_S = 300
+-- Folders never searched for nested repositories.
+local PRUNE = { "node_modules", ".build", "build", "dist", "target", "Library", "Temp", "obj", ".venv", "vendor", "Pods", "DerivedData" }
 local PER_PAGE = 50
 local SHOWN_MAX = 100
 local LOG_LINES = 4000
@@ -131,6 +131,15 @@ type State = {
 	seen: { [string]: string },
 	log: Log?,
 	timer: TimerHandle?,
+	-- Launch arguments: a fixed list of "owner/name" that wins over the setting.
+	args: { string },
+	-- True while the repositories come from the folder rather than from a list.
+	auto: boolean,
+	root: string?,
+	scanned: number?,
+	scanning: boolean,
+	-- The list setting last applied, to notice a change.
+	config: string?,
 }
 
 -- A pane id survives a restart; the state object identifies this run of the block.
@@ -501,7 +510,9 @@ end
 local function announce(state: State, run: Run)
 	local before = state.seen[run.key]
 	state.seen[run.key] = run.status
-	if before and before ~= "completed" and run.status == "completed" and run.conclusion ~= "skipped" then
+	if before and before ~= "completed" and run.status == "completed" and run.conclusion ~= "skipped"
+		and tern.kv.get("notify") ~= false
+	then
 		local word = look(run.status, run.conclusion)
 		local level: ToastLevel = if run.conclusion == "success" then "success" elseif failed(run.conclusion) then "error" else "info"
 		state.cx:toast(level, run.workflow .. " #" .. run.number .. ": " .. string.lower(word), short(run.repo) .. " · " .. run.title)
@@ -572,11 +583,139 @@ local function prune(state: State)
 	end
 end
 
+local function interval_s(): number
+	local v = tern.kv.get("interval")
+	return if type(v) == "number" and v >= 5 then v else DEFAULT_INTERVAL_S
+end
+
+-- The repositories a list names, launch arguments first, then the `repos` setting; nil when neither has any.
+local function listed_repos(state: State): { string }?
+	local stored = tern.kv.get("repos")
+	local source: { any } = if #state.args > 0 then state.args elseif type(stored) == "table" then stored else {}
+	local repos: { string } = {}
+	for _, repo in source do
+		if type(repo) == "string" and string.match(repo, "^[%w%.%-_]+/[%w%.%-_]+$") and not table.find(repos, repo) then
+			table.insert(repos, repo)
+		end
+	end
+	return if #repos > 0 then repos else nil
+end
+
+-- Applies a changed list setting: a list replaces the repositories, none starts looking in the folder.
+local function sync_config(state: State)
+	local list = listed_repos(state)
+	local config = if list then table.concat(list, ",") else ""
+	if config == state.config then
+		return
+	end
+	state.config = config
+	state.auto = list == nil
+	state.scanned = nil
+	state.repos = list or {}
+	if list and state.tab ~= "all" and not table.find(list, state.tab) then
+		state.tab = "all"
+	end
+end
+
+-- The outermost repository holding `dir`: nested clones and submodules belong to it.
+local function outermost(dir: string): string?
+	local found: string? = nil
+	local at = string.gsub(dir, "/+$", "")
+	while at ~= "" do
+		if tern.fs.exists(at .. "/.git") then
+			found = at
+		end
+		local parent = string.match(at, "^(.*)/[^/]*$")
+		if parent == nil or parent == at then
+			break
+		end
+		at = parent
+	end
+	return found
+end
+
+-- Looks for the GitHub repositories under the tab's folder: the remote `origin` of the outermost repository holding
+-- it and of every repository nested in that one (clones and submodules), then calls `done`.
+local function detect(state: State, done: () -> ())
+	local root = state.root
+	if not root then
+		state.scanned = os.time()
+		state.problem = "This tab's folder is not in a git repository. Pick repositories with CI settings in the palette."
+		state.cx:render()
+		return
+	end
+	state.scanning = true
+	local prune: { string } = {}
+	for _, name in PRUNE do
+		table.insert(prune, "-name '" .. name .. "'")
+	end
+	local script = "find \"$1\" -maxdepth 4 \\( " .. table.concat(prune, " -o ") .. " \\) -prune -o -name .git -print"
+		.. " | while IFS= read -r g; do git -C \"${g%/.git}\" remote get-url origin 2>/dev/null; done"
+	local env = { GIT_OPTIONAL_LOCKS = "0", PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
+	tern.process.run({ "/bin/sh", "-c", script, "sh", root }, { timeout_ms = 20000, env = env }, function(r: ProcessResult, _)
+		if not alive(state) then
+			return
+		end
+		state.scanning = false
+		state.scanned = os.time()
+		if not state.auto then
+			return
+		end
+		local repos: { string } = {}
+		for url in string.gmatch(r.stdout, "[^\n]+") do
+			local owner, name = string.match(url, "github%.com[:/]+([%w%.%-_]+)/([%w%.%-_]+)")
+			if owner and name then
+				local repo = owner .. "/" .. (string.gsub(name, "%.git$", ""))
+				if not table.find(repos, repo) then
+					table.insert(repos, repo)
+				end
+			end
+		end
+		table.sort(repos)
+		state.repos = repos
+		if state.tab ~= "all" and not table.find(repos, state.tab) then
+			state.tab = "all"
+		end
+		if #repos == 0 then
+			state.problem = "No GitHub repository under " .. root .. ". Pick repositories with CI settings in the palette."
+			state.cx:render()
+			return
+		end
+		done()
+	end)
+end
+
+-- In a folder's repositories, keeps only those that have workflow runs, once they were asked.
+local function drop_empty(state: State)
+	local kept: { string } = {}
+	for _, repo in state.repos do
+		if state.runs[repo] == nil or #state.runs[repo] > 0 then
+			table.insert(kept, repo)
+		end
+	end
+	state.repos = kept
+	if state.tab ~= "all" and not table.find(kept, state.tab) then
+		state.tab = "all"
+	end
+	if #kept == 0 and state.root then
+		state.problem = "No repository under " .. state.root .. " has workflow runs. Pick repositories with CI settings in the palette."
+	end
+end
+
 -- One poll: the runs of every repository due (all of them when `manual`), then the jobs of each run that is going,
 -- has jobs still going, or is selected without jobs yet. Renders once at the end.
 local function refresh(state: State, manual: boolean)
 	if not alive(state) or state.loading then
 		return
+	end
+	sync_config(state)
+	if state.auto and not state.scanning and (state.scanned == nil or os.time() - state.scanned >= SCAN_S) then
+		detect(state, function()
+			refresh(state, true)
+		end)
+		if #state.repos == 0 then
+			return
+		end
 	end
 	state.loading, state.manual = true, manual
 	if not state.token then
@@ -602,9 +741,10 @@ local function refresh(state: State, manual: boolean)
 		return
 	end
 	local now = os.time()
+	local idle = math.max(IDLE_S, interval_s())
 	local due: { string } = {}
 	for _, repo in state.repos do
-		if manual or going(state, repo) > 0 or now - (state.polled[repo] or 0) >= IDLE_S then
+		if manual or going(state, repo) > 0 or now - (state.polled[repo] or 0) >= idle then
 			table.insert(due, repo)
 		end
 	end
@@ -632,6 +772,9 @@ local function refresh(state: State, manual: boolean)
 				state.fetched = os.time()
 			end
 			prune(state)
+			if state.auto then
+				drop_empty(state)
+			end
 			refilter(state)
 			state.cx:render()
 		end)
@@ -670,7 +813,7 @@ local function poll(state: State)
 	if not alive(state) or state.timer then
 		return
 	end
-	state.timer = tern.timer(TICK_MS, function()
+	state.timer = tern.timer(interval_s() * 1000, function()
 		if not alive(state) then
 			return
 		end
@@ -1608,6 +1751,9 @@ local function legend(state: State): Node
 		table.insert(spans, ui.span(k[1], "key"))
 		table.insert(spans, ui.span(" " .. k[2] .. "    ", "muted"))
 	end
+	if not log then
+		table.insert(spans, ui.span("Settings: CI settings in the palette", "muted"))
+	end
 	local lines: { Node } = {}
 	if state.problem and next(state.runs) ~= nil then
 		table.insert(lines, ui.text({ ui.span(state.problem, "warning"), ui.span("   showing the last answer", "muted") }))
@@ -1659,18 +1805,6 @@ local function open_run(state: State, cx: BlockCx, key: string?)
 	end
 end
 
-local function repos_from(args: { string }): { string }
-	local repos: { string } = {}
-	local stored = tern.kv.get("repos")
-	local source: { any } = if #args > 0 then args elseif type(stored) == "table" then stored else DEFAULT_REPOS
-	for _, repo in source do
-		if type(repo) == "string" and string.match(repo, "^[%w%.%-_]+/[%w%.%-_]+$") then
-			table.insert(repos, repo)
-		end
-	end
-	return if #repos > 0 then repos else table.clone(DEFAULT_REPOS)
-end
-
 tern.block.define("runs", {
 	font = "sans",
 
@@ -1679,13 +1813,11 @@ tern.block.define("runs", {
 		if previous then
 			retire(previous)
 		end
-		local repos = repos_from(args)
 		local kept: any = if type(saved) == "table" then saved else {}
-		local tab = if kept.tab == "all" or table.find(repos, kept.tab) then kept.tab else "all"
 		local state: State = {
 			cx = cx,
-			repos = repos,
-			tab = tab,
+			repos = {},
+			tab = if type(kept.tab) == "string" then kept.tab else "all",
 			filter = if table.find(FILTERS, kept.filter) then kept.filter else "all",
 			selected = if type(kept.selected) == "string" then kept.selected else nil,
 			runs = {},
@@ -1704,6 +1836,12 @@ tern.block.define("runs", {
 			seen = {},
 			log = nil,
 			timer = nil,
+			args = args,
+			auto = false,
+			root = outermost(cx.cwd or ""),
+			scanned = nil,
+			scanning = false,
+			config = nil,
 		}
 		running[cx.pane] = state
 		refresh(state, true)
