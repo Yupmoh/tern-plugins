@@ -5,6 +5,7 @@ Plugins for [Tern](https://stencil.so/tern).
 | Plugin | What it does |
 | --- | --- |
 | [Kai](kai) | A workspaces sidebar: every session as a card with its agents, files, git changes and branches, plus live agent state |
+| [CI](ci) | GitHub Actions runs as a native tab: runs, jobs and steps update live, and job logs open in place, running ones included |
 
 ![Kai in a Tern window](kai/docs/images/hero.png)
 
@@ -25,9 +26,12 @@ Plugins for [Tern](https://stencil.so/tern).
 
 ```sh
 tern plugin install github.com/Yupmoh/tern-plugins/kai
+tern plugin install github.com/Yupmoh/tern-plugins/ci
 ```
 
 Add `--force` to update an installed copy.
+
+CI uses the GitHub CLI's sign-in (`gh auth login`). Live logs of running jobs also need Tern's browser signed in to github.com. It shows four In-Spades repositories by default. Set others with the kv key `repos`, a list of `owner/name`.
 
 ## Releasing
 

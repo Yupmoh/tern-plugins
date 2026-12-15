@@ -1,0 +1,12 @@
+schema = 1
+id = "ci"
+name = "CI"
+version = "0.1.0"
+description = "GitHub Actions runs as a native block: runs, jobs and steps update live, and a finished job's log opens in place."
+icon = "rocket"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "runs"
+title = "CI runs"
