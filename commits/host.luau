@@ -5,18 +5,25 @@
 --
 -- Each repository's HEAD and its upstream are read with the local git on a timer, so commits on the upstream that
 -- HEAD lacks show as "Not pulled" and commits HEAD has that the upstream lacks as "Not pushed". Only Fetch talks to
--- the remotes. The selected commit's message, files and diff show beside the list, and Show in Git (⏎) opens the
--- commit in Tern's own git view of its repository.
+-- the remotes, and the authors' pictures come from GitHub and Gravatar. The selected commit's message, files and diff
+-- show beside the list, and Show in Git (⏎) opens the commit in Tern's own git view of its repository.
+--
+-- It looks like Tern's git view: rows, graph, branch names and details have its sizes and colors (styles.css). The
+-- list is drawn from plain elements, since Tern's table holds neither a graph nor pictures. One repository shows its
+-- branches and merges; all of them together get a lane each.
 --
 -- Settings, kept in kv and changed with the palette's "Commits settings": `interval` (seconds between reads, 0 for
 -- none; many repositories are read less often, see REPO_S), `per_repo` (commits read from each repository), `depth`
 -- (how deep under the root nested repositories are looked for), `skip` (folder names never searched) and `hidden`
 -- (repositories left out, by their label). The block writes the labels it found to `found`, for the settings to offer.
 --
--- Keys: ↑/↓ (k/j) move, ⏎ shows in Git, / searches, Tab/⇧Tab ([/]) switch repository, c copies the SHA,
--- f fetches, r rereads.
+-- Keys: ↑/↓ (k/j) move, ⏎ shows in Git, / searches, p picks the repository, Tab/⇧Tab ([/]) switch to the next or
+-- previous one, c copies the SHA, f fetches, r rereads.
 
 local ui = tern.ui
+local avatars = require("./avatars")
+local changed = require("./files")
+local graph = require("./graph")
 local root_of = require("./root")
 
 local DEFAULT_INTERVAL_S = 15
@@ -29,7 +36,9 @@ local DEFAULT_PER_REPO = 150
 local DEFAULT_DEPTH = 4
 local SHOWN_MAX = 400
 local PATCH_MAX = 200 * 1024
-local WIDE_COLS = 110
+local WIDE_COLS = 90
+local DETAIL_COLS = 40
+local SHORT = 7
 local TITLE = "Commits"
 local WINDOWS = tern.runtime.os == "windows"
 -- Windows has no sh or find of its own: Git for Windows brings both, and its sh puts git, sed and head on PATH.
@@ -138,11 +147,15 @@ local function tern_exe(): string
 end
 
 -- Ids of the nodes events come from; they follow the keys view() gives its nodes.
-local TABLE_ID = "main.body.list.table"
-local SEARCH_ID = "main.body.list.bar.search"
-local NAV_ID = "main.nav"
+local PICKER_ID = "main.tools.repo"
+local SPLIT_ID = "main.split"
+local SEARCH_ID = "main.split.list.find"
+local ROWS_ID = "main.split.list.rows.all"
+-- The details' ids hold the commit's row, so the Path/Tree switch is known by its end.
+local TREE_END = ".files.head.tree"
 
--- One repository's log: its branch, its upstream, and HEAD's and the upstream's commits, newest first.
+-- One repository's log: its branch, its upstream, and HEAD's and the upstream's commits, newest first, each ended by
+-- a record separator.
 local READ_LOG = [[
 cd "$1" || exit 3
 b=$(git symbolic-ref -q --short HEAD)
@@ -154,63 +167,112 @@ if [ -n "$u" ]; then
   git rev-list "$u..HEAD" -- | sed 's/^/O\x1f/'
   revs="HEAD $u"
 fi
-git log -n "$2" --no-color --format='C%x1f%H%x1f%h%x1f%an%x1f%ct%x1f%s' $revs --
+printf '\036'
+git log -n "$2" --no-color --decorate=full \
+  --format='%H%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%D%x1f%s%x1f%<(160,trunc)%b%x1e' $revs --
 ]]
 
 -- One commit: its header and file stat, a line of two record separators, then at most $3 bytes of its patch.
 local READ_COMMIT = [[
 cd "$1" || exit 3
-git show --no-color -M --numstat --format='%H%x1f%an%x1f%ae%x1f%ct%x1f%B%x1e' "$2" -- || exit 4
+git -c core.quotepath=off show --no-color -M --raw --numstat --format='%B%x1e' "$2" -- || exit 4
 printf '\036\036\n'
-git show --no-color -M --format= --patch "$2" -- | head -c "$3"
+git -c core.quotepath=off show --no-color -M --format= --patch "$2" -- | head -c "$3"
 ]]
 
-type Repo = { path: string, name: string, label: string, branch: string?, upstream: string?, problem: string? }
+type Repo = {
+	-- Names the repository's rows, whatever its place in the list.
+	id: number,
+	path: string,
+	name: string,
+	label: string,
+	branch: string?,
+	upstream: string?,
+	problem: string?,
+	-- What the last read printed: the same again needs no work.
+	log: string?,
+}
+-- A branch or tag on a commit. `remote` marks a local branch whose remote branch is on the same commit.
+type Ref = { name: string, kind: "head" | "branch" | "remote" | "tag", remote: boolean }
 type Commit = {
 	key: string,
+	row: string,
 	repo: string,
 	sha: string,
 	short: string,
+	parents: { string },
 	author: string,
+	email: string,
 	time: number,
+	-- The time and place the list sorts by: never later than the commit above it in its own repository's log, so a
+	-- wrong clock can't put a commit below its parent.
+	at: number,
+	order: number,
+	refs: { Ref },
 	subject: string,
+	summary: string,
 	incoming: boolean,
 	outgoing: boolean,
 }
 type Detail = {
 	key: string,
 	loading: boolean,
-	author: string?,
-	email: string?,
 	body: string?,
-	files: { { path: string, added: string, removed: string } },
+	files: { changed.File },
 	patch: string?,
 	cut: boolean,
 	error: string?,
+	-- The whole message shows, the folders folded shut, and the one file whose diff shows.
+	more: boolean,
+	shut: { [string]: boolean },
+	file: string?,
 }
 type State = {
 	cx: BlockCx,
 	root: string?,
 	repos: { Repo },
+	lastRepo: number,
 	scanned: number?,
 	scanning: boolean,
 	commits: { [string]: { Commit } },
 	shown: { Commit },
+	rowKeys: { [string]: string },
+	graph: graph.Graph,
+	graphBlob: string?,
+	faces: avatars.Faces,
+	-- The list's rows as last built, and the one built as selected; nil after a change to what they show.
+	rows: { [string]: Node }?,
+	list: { Node },
+	marked: string?,
+	-- The day the dates were written for.
+	day: string?,
 	tab: string,
+	-- The repository picker: open, the text typed into it and its highlighted entry.
+	picking: boolean,
+	pickQuery: string,
+	pickActive: string?,
+	-- The panes' shares, by the split's direction, once dragged.
+	sizes: { [string]: { number } },
+	-- Files as folders rather than paths.
+	tree: boolean,
 	query: string,
 	searching: boolean,
 	selected: string?,
 	detail: Detail?,
 	loading: boolean,
 	pending: number,
+	fresh: boolean,
 	fetching: boolean,
 	fetchProblem: string?,
 	problem: string?,
 	updated: number?,
 	timer: TimerHandle?,
+	repaint: TimerHandle?,
 	-- The search settings the last scan used, so a change rescans.
 	scanKey: string?,
 }
+
+local NO_GRAPH = graph.dots({})
 
 -- A pane id survives a restart; the state object identifies this run of the block.
 local running: { [number]: State } = {}
@@ -232,7 +294,11 @@ local function retire(state: State)
 		state.timer:cancel()
 		state.timer = nil
 	end
-	state.commits, state.shown, state.detail = {}, {}, nil
+	if state.repaint then
+		state.repaint:cancel()
+		state.repaint = nil
+	end
+	state.commits, state.shown, state.detail, state.rows, state.list = {}, {}, nil, nil, {}
 end
 
 -- Whether this run of the block still shows. Blocks get no close hook, so a callback that finds its pane gone
@@ -278,6 +344,24 @@ local function when(t: number): string
 	return os.date("%b %d %Y", t) :: string
 end
 
+local function ago(t: number): string
+	local s = math.max(0, os.time() - t)
+	if s < 60 then
+		return "just now"
+	elseif s < 3600 then
+		return s // 60 .. "m ago"
+	elseif s < 86400 then
+		return s // 3600 .. "h ago"
+	elseif s < 7 * 86400 then
+		return s // 86400 .. "d ago"
+	elseif s < 30 * 86400 then
+		return s // (7 * 86400) .. "w ago"
+	elseif s < 365 * 86400 then
+		return s // (30 * 86400) .. "mo ago"
+	end
+	return s // (365 * 86400) .. "y ago"
+end
+
 local function find_repo(state: State, path: string): Repo?
 	for _, repo in state.repos do
 		if repo.path == path then
@@ -316,7 +400,62 @@ local function counts(state: State, path: string?): (number, number)
 	return incoming, outgoing
 end
 
--- The list the table shows: the tab's repositories, the search, newest first, capped.
+-- Whether `c` is the commit its repository has checked out.
+local function is_head(c: Commit): boolean
+	return c.refs[1] ~= nil and c.refs[1].kind == "head"
+end
+
+-- Draws the graph of the shown commits. One repository's history has its branches; several get a lane each, in the
+-- order they show up in the list; a search leaves dots, as the commits between its finds are missing.
+local function redraw(state: State)
+	local all = state.tab == "all"
+	local lane_of: { [string]: number } = {}
+	local lanes = 0
+	local rows: { graph.Row } = {}
+	for i, c in state.shown do
+		if all and not lane_of[c.repo] then
+			lane_of[c.repo] = lanes
+			lanes += 1
+		end
+		rows[i] = {
+			sha = c.sha,
+			parents = c.parents,
+			author = c.email,
+			lane = lane_of[c.repo],
+			linked = if all then is_head(c) else #c.refs > 0,
+		}
+	end
+	state.graph = if state.query ~= "" then graph.dots(rows) elseif all then graph.lanes(rows) else graph.history(rows)
+	state.graphBlob = if #rows > 0 then state.cx:blob(state.graph.svg, "image/svg+xml") else nil
+	state.rows = nil
+end
+
+-- Looks for the pictures of the shown commits' authors, and draws the ones that come together.
+local function find_faces(state: State)
+	local seen: { [string]: boolean } = {}
+	for _, c in state.shown do
+		if not seen[c.email] then
+			seen[c.email] = true
+			local added = avatars.look_up(state.cx, sh, state.faces, c.repo, c.email, function()
+				if not alive(state) or state.repaint then
+					return
+				end
+				state.repaint = tern.timer(200, function()
+					state.repaint = nil
+					if alive(state) then
+						state.rows = nil
+						state.cx:render()
+					end
+				end)
+			end)
+			if added then
+				state.rows = nil
+			end
+		end
+	end
+end
+
+-- The commits the list shows: the tab's repositories, the search, newest first, capped.
 local function refilter(state: State)
 	local needle = string.lower(state.query)
 	local all: { Commit } = {}
@@ -337,25 +476,64 @@ local function refilter(state: State)
 		end
 	end
 	table.sort(all, function(a: Commit, b: Commit): boolean
-		if a.time ~= b.time then
-			return a.time > b.time
+		if a.at ~= b.at then
+			return a.at > b.at
+		elseif a.repo ~= b.repo then
+			return a.repo < b.repo
 		end
-		return a.key < b.key
+		return a.order < b.order
 	end)
 	local shown: { Commit } = {}
+	state.rowKeys = {}
 	for i = 1, math.min(#all, SHOWN_MAX) do
 		shown[i] = all[i]
+		state.rowKeys[all[i].row] = all[i].key
 	end
 	state.shown = shown
+	state.day = os.date("%x") :: string
+	redraw(state)
+	find_faces(state)
 end
 
 -- Reading ----------------------------------------------------------------------------------------------------
+
+-- `text` is git's full decoration: `HEAD -> refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/main`.
+local function parse_refs(text: string): { Ref }
+	local refs: { Ref } = {}
+	local locals: { [string]: Ref } = {}
+	local remotes: { string } = {}
+	for _, item in string.split(text, ", ") do
+		local head = string.match(item, "^HEAD %-> refs/heads/(.+)$") or (if item == "HEAD" then item else nil)
+		local branch = string.match(item, "^refs/heads/(.+)$")
+		local tag = string.match(item, "^tag: refs/tags/(.+)$")
+		local remote = string.match(item, "^refs/remotes/(.+)$")
+		if head or branch then
+			local ref: Ref = { name = (head or branch) :: string, kind = if head then "head" else "branch", remote = false }
+			locals[ref.name] = ref
+			table.insert(refs, ref)
+		elseif tag then
+			table.insert(refs, { name = tag, kind = "tag", remote = false })
+		elseif remote and not string.find(remote, "/HEAD$") then
+			table.insert(remotes, remote)
+		end
+	end
+	for _, remote in remotes do
+		local ref = locals[string.match(remote, "^[^/]+/(.+)$") or ""]
+		if ref then
+			ref.remote = true
+		else
+			table.insert(refs, { name = remote, kind = "remote", remote = false })
+		end
+	end
+	return refs
+end
 
 local function parse_log(repo: Repo, out: string): { Commit }
 	local incoming: { [string]: boolean } = {}
 	local outgoing: { [string]: boolean } = {}
 	local commits: { Commit } = {}
-	for line in string.gmatch(out, "[^\n]+") do
+	local records = string.split(out, "\30")
+	for line in string.gmatch(records[1], "[^\n]+") do
 		local f = string.split(line, SEP)
 		local kind = f[1]
 		if kind == "B" then
@@ -365,17 +543,30 @@ local function parse_log(repo: Repo, out: string): { Commit }
 			incoming[f[2]] = true
 		elseif kind == "O" and f[2] then
 			outgoing[f[2]] = true
-		elseif kind == "C" and #f >= 6 then
-			local sha = f[2]
+		end
+	end
+	local at = math.huge
+	for i = 2, #records do
+		local f = string.split(records[i], SEP)
+		local sha = string.match(f[1], "%x+")
+		if sha and #f >= 8 then
+			local time = tonumber(f[5]) or 0
+			at = math.min(at, time)
 			table.insert(commits, {
 				key = repo.path .. ":" .. sha,
+				row = repo.id .. "-" .. string.sub(sha, 1, 16),
 				repo = repo.path,
 				sha = sha,
-				short = f[3],
-				author = f[4],
-				time = tonumber(f[5]) or 0,
-				-- A subject can hold the separator; keep everything after the time.
-				subject = table.concat(f, SEP, 6),
+				short = string.sub(sha, 1, SHORT),
+				parents = if f[2] ~= "" then string.split(f[2], " ") else {},
+				author = f[3],
+				email = f[4],
+				time = time,
+				at = at,
+				order = i,
+				refs = parse_refs(f[6]),
+				subject = f[7],
+				summary = string.match(f[8], "^%s*([^\n]-)%s*$") or first_line(f[8]),
 				incoming = incoming[sha] == true,
 				outgoing = outgoing[sha] == true,
 			})
@@ -394,48 +585,62 @@ local function select_commit(state: State, key: string?)
 	if state.detail and state.detail.key == c.key then
 		return
 	end
-	local detail: Detail = { key = c.key, loading = true, files = {}, cut = false }
+	local detail: Detail = { key = c.key, loading = true, files = {}, cut = false, more = false, shut = {} }
 	state.detail = detail
 	sh(READ_COMMIT, { c.repo, c.sha, tostring(PATCH_MAX) }, 20000, function(r: ProcessResult)
 		if not alive(state) or state.detail ~= detail then
 			return
 		end
 		detail.loading = false
-		local head, rest = string.match(r.stdout, "^(.-)\30(.*)$")
-		if r.status ~= 0 or not head then
+		local message, rest = string.match(r.stdout, "^(.-)\30(.*)$")
+		if r.status ~= 0 or not message then
 			detail.error = first_line(r.stderr) ~= "" and first_line(r.stderr) or "git show failed"
 			state.cx:render()
 			return
 		end
-		local f = string.split(head, SEP)
-		detail.author, detail.email = f[2], f[3]
-		local message = table.concat(f, SEP, 5)
 		local body = string.match(message, "^[^\n]*\n(.*)$")
-		detail.body = if body and string.match(body, "%S") then (string.gsub(body, "^%s+", "")) else nil
+		detail.body = if body then string.match(body, "^%s*(.-)%s*$") else nil
 		local stat, patch = string.match(rest or "", "^(.-)\30\30\n(.*)$")
-		local files: { { path: string, added: string, removed: string } } = {}
-		for line in string.gmatch(stat or "", "[^\n]+") do
-			local added, removed, path = string.match(line, "^(%S+)\t(%S+)\t(.+)$")
-			if added and removed and path then
-				-- A binary file counts "-" lines.
-				table.insert(files, { path = path, added = added, removed = removed })
-			end
-		end
-		detail.files = files
+		detail.files = changed.parse(stat or "", patch or "")
 		detail.patch = if patch and patch ~= "" then patch else nil
 		detail.cut = patch ~= nil and #patch >= PATCH_MAX
 		state.cx:render()
 	end)
 end
 
+local function index_of(state: State): number
+	for i, c in state.shown do
+		if c.key == state.selected then
+			return i
+		end
+	end
+	return 0
+end
+
+-- Selects the commit at `to` in the list and scrolls to it.
+local function move(state: State, to: number)
+	local c = state.shown[math.clamp(to, 1, math.max(1, #state.shown))]
+	select_commit(state, if c then c.key else nil)
+	if c then
+		state.cx:frame({ { "reveal", ROWS_ID .. "." .. c.row, "nearest" } })
+	end
+end
+
 local function finish_read(state: State)
 	state.loading = false
 	state.updated = os.time()
-	refilter(state)
-	if state.selected == nil or find_commit(state, state.selected) == nil then
-		select_commit(state, if state.shown[1] then state.shown[1].key else nil)
+	if state.fresh or state.day ~= os.date("%x") then
+		state.fresh = false
+		refilter(state)
+	else
+		find_faces(state)
 	end
 	state.cx:render()
+	-- The selected commit is gone, or was kept from before a restart and not read yet.
+	if state.detail == nil or find_commit(state, state.selected) == nil then
+		move(state, math.max(1, index_of(state)))
+		state.cx:render()
+	end
 end
 
 local function read_logs(state: State)
@@ -457,7 +662,11 @@ local function read_logs(state: State)
 			end
 			if r.status == 0 or r.stdout ~= "" then
 				repo.problem = nil
-				state.commits[repo.path] = parse_log(repo, r.stdout)
+				if repo.log ~= r.stdout or not state.commits[repo.path] then
+					repo.log = r.stdout
+					state.commits[repo.path] = parse_log(repo, r.stdout)
+					state.fresh = true
+				end
 			else
 				repo.problem = if r.timed_out then "git took too long" else first_line(r.stderr)
 			end
@@ -546,7 +755,11 @@ local function scan(state: State)
 			end
 			table.insert(found, label)
 			if not table.find(hidden, label) then
-				local repo: Repo = find_repo(state, path) or { path = path, name = name, label = label }
+				local repo = find_repo(state, path)
+				if not repo then
+					state.lastRepo += 1
+					repo = { id = state.lastRepo, path = path, name = name, label = label }
+				end
 				repo.label = label
 				table.insert(repos, repo)
 			end
@@ -563,6 +776,8 @@ local function scan(state: State)
 			tern.kv.set("found", offered)
 		end
 		state.repos = repos
+		-- Names and the set of repositories can change without a log changing.
+		state.fresh = true
 		for path in state.commits do
 			if not find_repo(state, path) then
 				state.commits[path] = nil
@@ -718,229 +933,486 @@ end
 
 -- View -------------------------------------------------------------------------------------------------------
 
-local function head(state: State): Node
-	local facts: { string } = {}
-	if state.root then
-		table.insert(facts, string.match(state.root, "[^/]+$") or state.root)
-	end
-	table.insert(facts, #state.repos .. (if #state.repos == 1 then " repository" else " repositories"))
-	if state.updated then
-		table.insert(facts, "read " .. os.date("%H:%M:%S", state.updated))
-	end
-	local status: { Node } = {}
-	local incoming, outgoing = counts(state, nil)
-	if incoming > 0 then
-		table.insert(status, with(ui.badge(incoming .. " not pulled", "info"), { key = "in" }))
-	end
-	if outgoing > 0 then
-		table.insert(status, with(ui.badge(outgoing .. " not pushed", "warning"), { key = "out" }))
-	end
-	if state.fetchProblem then
-		table.insert(status, with(ui.badge("Fetch: " .. state.fetchProblem, "error"), { key = "fetchp" }))
-	end
-	table.insert(status, ui.button("Fetch", {
-		key = "fetch",
-		icon = "download",
-		keys = { "f" },
-		busy = state.fetching,
-		actions = { click = "fetch" },
-	}))
-	table.insert(status, ui.button("Reread", {
-		key = "refresh",
-		icon = "repeat",
-		keys = { "r" },
-		busy = state.loading,
-		actions = { click = "refresh" },
-	}))
-	return ui.node("row", { key = "head", justify = "between", align = "center" }, {
-		ui.text({ ui.span(TITLE, "title"), ui.span("   " .. table.concat(facts, " · "), "muted") }),
-		ui.node("row", { key = "end", gap = "sm", align = "center" }, status),
+local el = ui.el
+
+local FILE_KINDS = { A = "added", M = "modified", D = "deleted", R = "renamed", C = "copied", T = "retyped" }
+local FILE_ORDER = { "A", "M", "D", "R", "C", "T" }
+-- Classes of styles.css reach this lane; a wider graph runs past its column's edge.
+local LANES_MAX = 26
+
+local function icon(key: string, name: string): Node
+	return ui.node("icon", { key = key, name = name })
+end
+
+local function icon_button(key: string, name: string, title: string, act: string, busy: boolean?): Node
+	return ui.node("button", {
+		key = key,
+		icon = name,
+		variant = "quiet",
+		size = "sm",
+		title = title,
+		busy = busy == true,
+		actions = { click = act },
 	})
 end
 
-local function nav(state: State): Node
-	local function label(name: string, n: number): Spans
-		return if n > 0 then { ui.span(name .. " "), ui.span(tostring(n), "muted") } else name
-	end
-	local items: { any } = { { id = "all", label = label("All", (counts(state, nil))) } }
-	for _, repo in state.repos do
-		local incoming = counts(state, repo.path)
-		table.insert(items, { id = repo.path, label = label(repo.label, incoming) })
-	end
-	return ui.node("tabs", { key = "nav", role = "commits.nav", active = state.tab, items = items })
-end
-
-local function bar(state: State): Node
-	local note = if #state.shown >= SHOWN_MAX then "Newest " .. SHOWN_MAX .. " shown" else #state.shown .. " commits"
-	local problems: { string } = {}
-	for _, repo in state.repos do
-		if repo.problem and (state.tab == "all" or state.tab == repo.path) then
-			table.insert(problems, repo.label .. ": " .. repo.problem)
-		end
-	end
-	local left: { Node } = {
-		with(ui.text({ ui.span(note, "muted") }), { key = "note" }),
-	}
-	if #problems > 0 then
-		table.insert(left, with(ui.text({ ui.span(table.concat(problems, " · "), "warning") }), { key = "problems" }))
-	end
-	return ui.node("row", { key = "bar", justify = "between", align = "center", gap = "md" }, {
-		ui.node("row", { key = "left", gap = "md", align = "center" }, left),
-		ui.node("input", {
-			key = "search",
-			text = state.query,
-			cursor = #state.query,
-			placeholder = "Search messages, authors, SHAs  ( / )",
-			icon = "search",
-			clear = state.query ~= "",
-		}),
+-- The author's picture, else their initials. An `avatar` can hold a picture too, but loses it when the window restarts.
+local function face(state: State, c: Commit, size: "xs" | "md"): Node
+	local blob = state.faces[string.lower(c.email)]
+	return el("span", { key = "face", class = "cm-pic " .. size, title = c.author .. " <" .. c.email .. ">" }, {
+		if blob
+			then ui.node("image", { key = "pic", blob = blob, alt = c.author })
+			else ui.node("avatar", { key = "initials", text = c.author, seed = c.email, size = size }),
 	})
 end
 
-local function commits_table(state: State): Node
-	local all = state.tab == "all"
-	local cols: { any } = {
-		{ id = "state", head = "", priority = 7 },
-	}
-	if all then
-		table.insert(cols, { id = "repo", head = "Repository", priority = 8 })
+local REF_ICONS = { head = "check", branch = "branch", remote = "globe", tag = "tag" }
+
+local function chip(key: string, ref: Ref, label: string): Node
+	local parts = { icon("ic", REF_ICONS[ref.kind]), el("span", { key = "nm", class = "nm", text = label }) }
+	if ref.remote then
+		table.insert(parts, icon("rb", "globe"))
 	end
-	table.insert(cols, { id = "message", head = "Commit message", grow = 1, truncate = "end", priority = 9 })
-	table.insert(cols, { id = "author", head = "Author", priority = 5 })
-	table.insert(cols, { id = "date", head = "Date", align = "end", priority = 6 })
-	table.insert(cols, { id = "sha", head = "SHA", mono = true, priority = 4 })
-	local rows: { any } = {}
-	for _, c in state.shown do
-		local repo = find_repo(state, c.repo)
-		local stateCell: any = ""
-		if c.incoming then
-			stateCell = { text = "Not pulled", dot = "info" }
-		elseif c.outgoing then
-			stateCell = { text = "Not pushed", dot = "warning" }
+	return el("span", { key = key, class = "cm-chip " .. ref.kind, title = ref.name .. (if ref.remote then ", also on the remote" else "") }, parts)
+end
+
+-- "Not pulled" or "Not pushed" before a commit's message; nil when both sides have it.
+local function sync_pill(c: Commit): Node?
+	if c.incoming then
+		return el("span", { key = "sync", class = "cm-sync in", text = "Not pulled" })
+	elseif c.outgoing then
+		return el("span", { key = "sync", class = "cm-sync out", text = "Not pushed" })
+	end
+	return nil
+end
+
+local ALL_LABEL = "All repositories"
+
+-- The picker's value: a repository's label, since the picker shows a value as it is once typing hides its option.
+local function tab_label(state: State): string
+	local repo = if state.tab ~= "all" then find_repo(state, state.tab) else nil
+	return if repo then repo.label else ALL_LABEL
+end
+
+-- The options of the repository picker that match what is typed into it.
+local function pick_options(state: State): { any }
+	local needle = string.lower(state.pickQuery)
+	local options: { any } = {}
+	local function offer(option: any)
+		if needle == "" or string.find(string.lower(option.value), needle, 1, true) then
+			table.insert(options, option)
 		end
-		table.insert(rows, {
-			id = c.key,
-			menu = { "show-in-git", "copy-sha" },
-			cells = {
-				state = stateCell,
-				repo = { ui.span(if repo then repo.label else c.repo, "muted") },
-				message = c.subject,
-				author = { ui.span(c.author, "muted") },
-				date = { ui.span(when(c.time), "muted") },
-				sha = { ui.span(c.short, "muted") },
-			},
+	end
+	offer({ value = ALL_LABEL, icon = "layers", detail = tostring(#state.repos) })
+	for _, repo in state.repos do
+		local incoming, outgoing = counts(state, repo.path)
+		local facts: { string } = {}
+		if incoming > 0 then
+			table.insert(facts, incoming .. " not pulled")
+		end
+		if outgoing > 0 then
+			table.insert(facts, outgoing .. " not pushed")
+		end
+		offer({
+			value = repo.label,
+			icon = "folder",
+			detail = if #facts > 0 then table.concat(facts, ", ") else repo.branch,
 		})
 	end
-	return ui.node("table", {
-		key = "table",
-		selectable = true,
-		selected = state.selected,
-		empty = if state.query ~= "" then "No commit matches " .. state.query else "No commits",
-		cols = cols,
-		rows = rows,
+	return options
+end
+
+-- The bar over the list: which repository shows and its branch, Fetch and Reread, and what is out of step.
+local function tools(state: State): Node
+	local repo = if state.tab ~= "all" then find_repo(state, state.tab) else nil
+	local parts: { Node } = {
+		ui.node("select", {
+			key = "repo",
+			variant = "quiet",
+			size = "sm",
+			search = true,
+			value = tab_label(state),
+			options = pick_options(state),
+			open = state.picking,
+			active = state.pickActive or tab_label(state),
+			query = state.pickQuery,
+			total = #state.repos + 1,
+			placeholder = "Find a repository…",
+			aria = "Repository",
+			title = "Switch repository  p, or Tab for the next one",
+		}),
+	}
+	if repo and repo.branch then
+		table.insert(parts, el("span", { key = "branch", class = "cm-branch", title = if repo.upstream then "Follows " .. repo.upstream else "Has no upstream" }, {
+			icon("ic", "branch"),
+			el("span", { key = "nm", class = "nm", text = repo.branch }),
+		}))
+	end
+	table.insert(parts, icon_button("fetch", "repeat", "Fetch every repository  f", "fetch", state.fetching))
+	table.insert(parts, icon_button("refresh", "history", "Read the repositories again  r", "refresh", state.loading))
+
+	local incoming, outgoing = counts(state, if repo then repo.path else nil)
+	local notes: { Node } = {}
+	local function note(key: string, tone: string, text: string)
+		table.insert(notes, el("span", { key = key, class = "cm-note " .. tone, text = text, title = text }))
+	end
+	if state.fetchProblem then
+		note("fetch", "bad", "Fetch: " .. state.fetchProblem)
+	end
+	for _, r in state.repos do
+		if r.problem and (repo == nil or repo == r) then
+			note("p" .. r.id, "warn", r.label .. ": " .. r.problem)
+		end
+	end
+	if incoming > 0 then
+		note("in", "in", incoming .. " not pulled")
+	end
+	if outgoing > 0 then
+		note("out", "warn", outgoing .. " not pushed")
+	end
+	local shown = if #state.shown >= SHOWN_MAX then "newest " .. SHOWN_MAX .. " commits" elseif #state.shown == 1 then "1 commit" else #state.shown .. " commits"
+	note("shown", "", shown .. (if state.updated then ", read " .. os.date("%H:%M", state.updated) else ""))
+	table.insert(parts, el("div", { key = "notes", class = "cm-notes" }, notes))
+	return el("div", { key = "tools", class = "cm-tools" }, parts)
+end
+
+-- What a row's first column holds: its repository in the list of all of them, else the branches and tags on it.
+local function row_names(state: State, c: Commit): { Node }
+	if state.tab == "all" then
+		local repo = find_repo(state, c.repo)
+		local label = if repo then repo.label else c.repo
+		if is_head(c) then
+			return { chip("r1", c.refs[1], label), el("span", { key = "link", class = "cm-link" }) }
+		end
+		return { el("span", { key = "name", class = "cm-repo", text = label }) }
+	elseif #c.refs == 0 then
+		return {}
+	end
+	local names: { Node } = { chip("r1", c.refs[1], c.refs[1].name) }
+	if #c.refs > 1 then
+		local rest: { string } = {}
+		for i = 2, #c.refs do
+			table.insert(rest, c.refs[i].name)
+		end
+		table.insert(names, el("span", { key = "more", class = "cm-chip more", text = "+" .. #rest, title = table.concat(rest, "\n") }))
+	end
+	table.insert(names, el("span", { key = "link", class = "cm-link" }))
+	return names
+end
+
+local ROW_MENU = {
+	{ id = "show-in-git", label = "Show in Git", icon = "commit" },
+	{ id = "copy-sha", label = "Copy SHA", icon = "copy" },
+}
+
+local function row_class(state: State, i: number, c: Commit): string
+	return "cm-row l" .. state.graph.lane[i] % 10 .. (if c.key == state.selected then " sel" else "")
+end
+
+local function row_node(state: State, i: number, c: Commit): Node
+	local lane = state.graph.lane[i]
+	local message: { Node } = {}
+	local sync = sync_pill(c)
+	if sync then
+		table.insert(message, sync)
+	end
+	table.insert(message, el("span", { key = "subject", class = "cm-subj", text = c.subject }))
+	if c.summary ~= "" then
+		table.insert(message, el("span", { key = "summary", class = "cm-sum", text = c.summary }))
+	end
+	local on_lane: { Node } = {}
+	if state.graph.face[i] and lane < LANES_MAX then
+		on_lane[1] = el("span", { key = "at", class = "cm-face cm-i" .. lane }, { face(state, c, "xs") })
+	end
+	return el("div", {
+		key = c.row,
+		class = row_class(state, i, c),
+		attrs = { role = "option" },
+		actions = { click = "select", dblclick = "activate", menu = ROW_MENU },
+	}, {
+		el("div", { key = "names", class = "cm-c cm-names" }, row_names(state, c)),
+		el("div", { key = "lanes", class = "cm-c cm-lanes" }, on_lane),
+		el("div", { key = "message", class = "cm-c cm-msg" }, message),
+		el("div", { key = "author", class = "cm-c cm-author" }, { face(state, c, "xs"), el("span", { key = "nm", class = "nm", text = c.author }) }),
+		el("div", { key = "date", class = "cm-c cm-date", text = when(c.time), title = os.date("%b %d, %Y, %H:%M", c.time) }),
+		el("div", { key = "sha", class = "cm-c cm-sha", text = c.short }),
 	})
 end
 
-local function detail_view(state: State, wide: boolean): Node
-	local props: { [string]: any } = { key = "detail" }
-	if wide then
-		props.grow, props.basis = 2, 0
+-- The list's rows, kept between renders: a move of the selection only changes the two rows it concerns.
+local function row_nodes(state: State): { Node }
+	local rows = state.rows
+	if not rows then
+		rows = {}
+		state.list = {}
+		for i, c in state.shown do
+			local node = row_node(state, i, c)
+			state.list[i] = node
+			rows[c.key] = node
+		end
+		state.rows = rows
+	elseif state.marked ~= state.selected then
+		for i, c in state.shown do
+			if c.key == state.marked or c.key == state.selected then
+				with(rows[c.key], { class = row_class(state, i, c) })
+			end
+		end
 	end
+	state.marked = state.selected
+	return state.list
+end
+
+local function commit_list(state: State): Node
+	local g = state.graph
+	local function head(name: string, text: string): Node
+		return el("div", { key = name, class = "cm-h cm-" .. name, text = text })
+	end
+	local body: { Node } = {}
+	if #state.shown == 0 then
+		body[1] = ui.node("empty", {
+			key = "none",
+			icon = "search",
+			title = if state.query ~= "" then "No commit matches " .. state.query else "No commits",
+			text = if state.query ~= "" then "Search looks at messages, authors, SHAs and repository names" else nil,
+		})
+	else
+		-- The graph lies over the rows, so its lines run on from one row to the next.
+		local all = table.clone(row_nodes(state))
+		table.insert(all, el("div", { key = "graph", class = "cm-graph" }, {
+			ui.node("image", { key = "svg", blob = state.graphBlob, w = g.width, h = g.height, alt = "Commit graph" }),
+		}))
+		body[1] = el("div", { key = "all", class = "cm-rows", attrs = { role = "listbox" } }, all)
+	end
+	return el("div", { key = "list", class = "cm-list cm-p" .. g.pitch .. " cm-n" .. math.min(g.lanes, LANES_MAX) }, {
+		ui.node("input", {
+			key = "find",
+			role = "commits.find",
+			text = state.query,
+			cursor = #state.query,
+			placeholder = "Find commits",
+			title = "Find commits  /",
+			icon = "search",
+			clear = true,
+		}),
+		el("div", { key = "head", class = "cm-head" }, {
+			head("names", if state.tab == "all" then "Repository" else "Branch / Tag"),
+			head("lanes", "Graph"),
+			head("msg", "Commit message"),
+			head("author", "Author"),
+			head("date", "Date"),
+			head("sha", "SHA"),
+		}),
+		ui.node("scroll", { key = "rows", role = "commits.rows", grow = 1 }, body),
+	})
+end
+
+local function changed_lines(added: number, removed: number): { Node }
+	local parts: { Node } = {}
+	if added > 0 then
+		table.insert(parts, el("span", { key = "a", class = "a", text = "+" .. added }))
+	end
+	if removed > 0 then
+		table.insert(parts, el("span", { key = "d", class = "d", text = "−" .. removed }))
+	end
+	return parts
+end
+
+local function file_row(state: State, d: Detail, row: changed.Row): Node
+	local deep = " cm-d" .. math.min(row.depth, 9)
+	local file = row.file
+	if not file then
+		return el("div", { key = "d:" .. row.path, class = "cm-frow folder" .. deep, title = row.path, actions = { click = "folder=" .. row.path } }, {
+			icon("chev", if d.shut[row.path] then "chev-r" else "chev"),
+			icon("ic", if d.shut[row.path] then "folder" else "folder-open"),
+			el("span", { key = "nm", class = "nm", text = row.name }),
+			el("span", { key = "n", class = "n", text = tostring(row.count) }),
+		})
+	end
+	local stat = if file.added then changed_lines(file.added, file.removed or 0) else { el("span", { key = "bin", text = "binary" }) }
+	return el("div", {
+		key = "f:" .. row.path,
+		class = "cm-frow" .. deep .. (if d.file == file.path then " sel" else ""),
+		title = file.path .. (if d.file == file.path then "\nClick for the diff of every file" else "\nClick for only its diff"),
+		actions = { click = "file=" .. file.path },
+	}, {
+		el("span", { key = "st", class = "cm-st " .. file.kind, text = file.kind, title = FILE_KINDS[file.kind] }),
+		el("span", { key = "nm", class = "nm", text = row.name }),
+		el("span", { key = "stat", class = "cm-stat" }, stat),
+	})
+end
+
+local function files_section(state: State, d: Detail): Node
+	local kinds: { [string]: number } = {}
+	local added, removed = 0, 0
+	for _, file in d.files do
+		kinds[file.kind] = (kinds[file.kind] or 0) + 1
+		added += file.added or 0
+		removed += file.removed or 0
+	end
+	local facts: { Node } = {}
+	for _, kind in FILE_ORDER do
+		if kinds[kind] then
+			table.insert(facts, el("span", { key = kind, class = "k " .. kind }, {
+				el("b", { key = "n", text = tostring(kinds[kind]) }),
+				el("span", { key = "t", text = " " .. FILE_KINDS[kind] }),
+			}))
+		end
+	end
+	table.insert(facts, el("span", { key = "stat", class = "cm-stat" }, changed_lines(added, removed)))
+	local rows: { Node } = {}
+	for _, row in if state.tree then changed.tree(d.files, d.shut) else changed.list(d.files) do
+		table.insert(rows, file_row(state, d, row))
+	end
+	return el("div", { key = "files", class = "cm-sec cm-files" }, {
+		el("div", { key = "head", class = "cm-fhead" }, {
+			el("span", { key = "t", class = "t", text = "Files" }),
+			el("span", { key = "n", class = "cm-pill", text = tostring(#d.files) }),
+			ui.node("tabs", {
+				key = "tree",
+				role = "commits.tree",
+				variant = "segmented",
+				active = if state.tree then "tree" else "path",
+				items = { { id = "path", label = "Path", icon = "list" }, { id = "tree", label = "Tree", icon = "tree" } },
+			}),
+		}),
+		el("div", { key = "facts", class = "cm-facts" }, facts),
+		el("div", { key = "rows", class = "cm-frows" }, rows),
+	})
+end
+
+-- The diff of the picked file, else of every file.
+local function diff_section(d: Detail): Node
+	local parts: { Node } = {}
+	local text, path = d.patch, nil :: string?
+	for _, file in d.files do
+		if file.path == d.file then
+			text, path = file.patch, file.path
+		end
+	end
+	if text then
+		table.insert(parts, with(ui.diff(text, path), { key = "diff" }))
+	elseif not path then
+		table.insert(parts, el("div", { key = "none", class = "cm-quiet", text = "No changes of its own (a merge, or an empty commit)" }))
+	elseif not d.cut then
+		table.insert(parts, el("div", { key = "none", class = "cm-quiet", text = "No diff of its own for this file" }))
+	end
+	if d.cut then
+		table.insert(parts, el("div", { key = "cut", class = "cm-quiet", text = "The diff stops at " .. PATCH_MAX // 1024 .. " KB here. Show in Git has all of it." }))
+	end
+	return el("div", { key = "diff", class = "cm-sec cm-diff" }, parts)
+end
+
+-- Longer messages fold to the height styles.css gives `.cut`.
+local function is_long(body: string): boolean
+	local _, breaks = string.gsub(body, "\n", "")
+	return breaks >= 10 or #body > 480
+end
+
+local function detail_view(state: State): Node
 	local c = find_commit(state, state.selected)
 	local d = state.detail
 	if not c or not d then
-		props.head = "No commit selected"
-		return ui.node("card", props, { ui.text({ ui.span("Select a commit", "muted") }) })
+		return el("div", { key = "detail", class = "cm-detail" }, { ui.node("empty", { key = "none", icon = "commit", title = "No commit selected" }) })
 	end
 	local repo = find_repo(state, c.repo)
-	local meta = {
-		ui.span(if repo then repo.name else c.repo, "strong"),
-		ui.span("   " .. (d.author or c.author) .. "   " .. os.date("%a %b %d %Y, %H:%M", c.time) .. "   " .. c.sha, "muted"),
+	local lane = "l0"
+	for i, shown in state.shown do
+		if shown.key == c.key then
+			lane = "l" .. state.graph.lane[i] % 10
+			break
+		end
+	end
+
+	local names: { Node } = { el("span", { key = "repo", class = "cm-chip repo", title = c.repo }, {
+		icon("ic", "folder"),
+		el("span", { key = "nm", class = "nm", text = if repo then repo.name else c.repo }),
+	}) }
+	for i, ref in c.refs do
+		table.insert(names, chip("r" .. i, ref, ref.name))
+	end
+	local sync = sync_pill(c)
+	if sync then
+		sync.p.title = if c.incoming
+			then "On " .. (repo and repo.upstream or "the upstream") .. ", not in your checkout yet"
+			else "Only in your checkout"
+		table.insert(names, sync)
+	end
+	local message: { Node } = {
+		el("div", { key = "names", class = "cm-chips" }, names),
+		el("div", { key = "subject", class = "cm-subject", text = c.subject }),
 	}
-	local children: { Node } = { with(ui.text(meta), { key = "meta" }) }
-	if c.incoming then
-		table.insert(children, with(ui.text({ ui.span("Not pulled: on " .. (repo and repo.upstream or "the upstream") .. ", not in your checkout yet", "info") }), { key = "where" }))
-	elseif c.outgoing then
-		table.insert(children, with(ui.text({ ui.span("Not pushed: only in your checkout", "warning") }), { key = "where" }))
+	if d.body and d.body ~= "" then
+		local long = is_long(d.body)
+		table.insert(message, el("div", { key = "body", class = "cm-body" .. (if long and not d.more then " cut" else ""), text = d.body }))
+		if long then
+			table.insert(message, el("div", { key = "more", class = "cm-more", text = if d.more then "Show less" else "Show more", actions = { click = "more" } }))
+		end
 	end
-	table.insert(children, ui.node("row", { key = "acts", gap = "sm" }, {
-		ui.button("Show in Git", { key = "git", size = "sm", icon = "git-commit", keys = { "⏎" }, actions = { click = "show-in-git" } }),
-		ui.button("Copy SHA", { key = "copy", size = "sm", icon = "copy", keys = { "c" }, actions = { click = "copy-sha" } }),
-	}))
-	if d.body then
-		table.insert(children, with(ui.md(d.body), { key = "body" }))
+
+	local parents: { Node } = {}
+	for i, parent in c.parents do
+		table.insert(parents, el("span", { key = "p" .. i, class = "cm-parent", title = "Go to " .. parent, actions = { click = "parent=" .. parent } }, {
+			icon("ic", "commit"),
+			el("span", { key = "t", text = string.sub(parent, 1, SHORT) }),
+		}))
 	end
+	local facts: { Node } = {
+		el("div", { key = "sha", class = "cm-kv" }, {
+			el("span", { key = "k", class = "k", text = "SHA" }),
+			el("span", { key = "v", class = "v", text = c.sha }),
+			icon_button("copy", "copy", "Copy SHA  c", "copy-sha"),
+		}),
+	}
+	if #parents > 0 then
+		table.insert(facts, el("div", { key = "parents", class = "cm-kv" }, {
+			el("span", { key = "k", class = "k", text = if #parents > 1 then "Parents" else "Parent" }),
+			el("span", { key = "v", class = "v chips" }, parents),
+		}))
+	end
+
+	local sections: { Node } = {
+		el("div", { key = "message", class = "cm-sec" }, message),
+		el("div", { key = "who", class = "cm-sec cm-who" }, {
+			face(state, c, "md"),
+			el("div", { key = "text", class = "cm-whom" }, {
+				el("div", { key = "nm", class = "nm" }, {
+					el("b", { key = "n", text = c.author }),
+					el("span", { key = "e", text = c.email }),
+				}),
+				el("div", { key = "when", class = "when", text = os.date("%b %d, %Y · %H:%M", c.time) .. " · " .. ago(c.time) }),
+			}),
+		}),
+		el("div", { key = "facts", class = "cm-sec" }, facts),
+	}
 	if d.loading then
-		table.insert(children, ui.node("shimmer", { key = "loading", text = "Reading the commit…" }))
+		table.insert(sections, el("div", { key = "loading", class = "cm-sec" }, { ui.node("skeleton", { key = "rows", variant = "rows" }) }))
 	elseif d.error then
-		table.insert(children, with(ui.text({ ui.span(d.error, "error") }), { key = "error" }))
+		table.insert(sections, el("div", { key = "error", class = "cm-sec" }, { ui.text({ ui.span(d.error, "error") }) }))
 	else
 		if #d.files > 0 then
-			local rows: { any } = {}
-			for i, f in d.files do
-				table.insert(rows, {
-					id = "f" .. i,
-					cells = {
-						path = f.path,
-						added = { ui.span(if f.added == "-" then "bin" elseif f.added == "0" then "" else "+" .. f.added, "ok") },
-						removed = { ui.span(if f.removed == "-" or f.removed == "0" then "" else "-" .. f.removed, "error") },
-					},
-				})
-			end
-			table.insert(children, ui.node("table", {
-				key = "files",
-				cols = {
-					{ id = "path", head = #d.files .. (if #d.files == 1 then " file" else " files"), grow = 1, truncate = "start", priority = 9 },
-					{ id = "added", head = "", align = "end", mono = true, priority = 8 },
-					{ id = "removed", head = "", align = "end", mono = true, priority = 7 },
-				},
-				rows = rows,
-			}))
+			table.insert(sections, files_section(state, d))
 		end
-		if d.patch then
-			table.insert(children, with(ui.diff(d.patch), { key = "diff" }))
-			if d.cut then
-				table.insert(children, with(ui.text({ ui.span("The diff stops at " .. PATCH_MAX // 1024 .. " KB here. Show in Git has all of it.", "muted") }), { key = "cut" }))
-			end
-		else
-			table.insert(children, with(ui.text({ ui.span("No changes of its own (a merge, or an empty commit)", "muted") }), { key = "nodiff" }))
-		end
+		table.insert(sections, diff_section(d))
 	end
-	props.head = c.subject
-	return ui.node("card", props, children)
-end
-
-local function legend(_state: State): Node
-	return ui.col({
-		ui.text({
-			ui.span("↑↓", "key"), ui.span(" move   ", "muted"),
-			ui.span("⏎", "key"), ui.span(" show in Git   ", "muted"),
-			ui.span("/", "key"), ui.span(" search   ", "muted"),
-			ui.span("Tab", "key"), ui.span(" repository   ", "muted"),
-			ui.span("c", "key"), ui.span(" copy SHA   ", "muted"),
-			ui.span("f", "key"), ui.span(" fetch   ", "muted"),
-			ui.span("r", "key"), ui.span(" reread    ", "muted"),
-			ui.span("Settings: Commits settings in the palette", "muted"),
+	return el("div", { key = "detail", class = "cm-detail " .. lane }, {
+		el("div", { key = "head", class = "cm-dhead" }, {
+			icon("ic", "commit"),
+			el("span", { key = "t", class = "t", text = "Commit" }),
+			el("span", { key = "sha", class = "cm-pill", text = c.short }),
+			ui.button("Show in Git", { key = "git", variant = "quiet", size = "sm", icon = "open", keys = { "enter" }, actions = { click = "show-in-git" } }),
 		}),
+		ui.node("scroll", { key = "c" .. c.row, role = "commits.detail", grow = 1 }, sections),
 	})
 end
 
 -- Block ------------------------------------------------------------------------------------------------------
 
-local function index_of(state: State): number
-	for i, c in state.shown do
-		if c.key == state.selected then
-			return i
-		end
-	end
-	return 0
-end
-
-local function move(state: State, to: number)
-	local c = state.shown[math.clamp(to, 1, math.max(1, #state.shown))]
-	if c then
-		select_commit(state, c.key)
-	end
+local function show_tab(state: State, tab: string)
+	state.tab = tab
+	refilter(state)
+	-- The new list's rows have to be drawn before one can be scrolled to.
+	state.cx:render()
+	move(state, math.max(1, index_of(state)))
 end
 
 local function switch_tab(state: State, step: number)
@@ -949,11 +1421,7 @@ local function switch_tab(state: State, step: number)
 		table.insert(tabs, repo.path)
 	end
 	local at = table.find(tabs, state.tab) or 1
-	state.tab = tabs[(at - 1 + step) % #tabs + 1]
-	refilter(state)
-	if find_commit(state, state.selected) == nil or index_of(state) == 0 then
-		move(state, 1)
-	end
+	show_tab(state, tabs[(at - 1 + step) % #tabs + 1])
 end
 
 local function set_query(state: State, query: string)
@@ -967,6 +1435,53 @@ end
 local function focus_search(state: State, on: boolean)
 	state.searching = on
 	state.cx:frame({ { "focus", if on then SEARCH_ID else tern.json.null } })
+end
+
+local function without_last(text: string): string
+	return (string.gsub(text, "[%z\1-\127\194-\244][\128-\191]*$", ""))
+end
+
+local function open_picker(state: State, open: boolean)
+	state.picking, state.pickQuery, state.pickActive = open, "", nil
+end
+
+local function pick(state: State, label: string)
+	for _, repo in state.repos do
+		if repo.label == label then
+			show_tab(state, repo.path)
+			return
+		end
+	end
+	show_tab(state, "all")
+end
+
+-- A key while the repository picker is open.
+local function pick_key(state: State, key: Key): boolean
+	local options = pick_options(state)
+	local at = 0
+	for i, option in options do
+		if option.value == (state.pickActive or tab_label(state)) then
+			at = i
+		end
+	end
+	if key.name == "escape" then
+		open_picker(state, false)
+	elseif key.name == "enter" then
+		open_picker(state, false)
+		if options[at] then
+			pick(state, options[at].value)
+		end
+	elseif key.name == "up" or key.name == "down" then
+		local option = options[math.clamp(at + (if key.name == "up" then -1 else 1), 1, math.max(1, #options))]
+		state.pickActive = if option then option.value else nil
+	elseif key.name == "backspace" or (key.text and key.text ~= "") then
+		state.pickQuery = if key.name == "backspace" then without_last(state.pickQuery) else state.pickQuery .. key.text :: string
+		local first = pick_options(state)[1]
+		state.pickActive = if first then first.value else nil
+	else
+		return false
+	end
+	return true
 end
 
 tern.block.define("log", {
@@ -983,22 +1498,38 @@ tern.block.define("log", {
 			cx = cx,
 			root = root_of(start),
 			repos = {},
+			lastRepo = 0,
 			scanned = nil,
 			scanning = false,
 			commits = {},
 			shown = {},
+			rowKeys = {},
+			graph = NO_GRAPH,
+			graphBlob = nil,
+			faces = {},
+			rows = nil,
+			list = {},
+			marked = nil,
+			day = nil,
 			tab = if type(kept.tab) == "string" then kept.tab else "all",
+			picking = false,
+			pickQuery = "",
+			pickActive = nil,
+			sizes = if type(kept.sizes) == "table" then kept.sizes else {},
+			tree = kept.tree ~= false,
 			query = if type(kept.query) == "string" then kept.query else "",
 			searching = false,
 			selected = if type(kept.selected) == "string" then kept.selected else nil,
 			detail = nil,
 			loading = false,
 			pending = 0,
+			fresh = false,
 			fetching = false,
 			fetchProblem = nil,
 			problem = nil,
 			updated = nil,
 			timer = nil,
+			repaint = nil,
 		}
 		running[cx.pane] = state
 		if state.root then
@@ -1016,28 +1547,32 @@ tern.block.define("log", {
 	end,
 
 	view = function(state: State, cx: BlockCx): BlockView
-		local parts: { Node } = { head(state) }
+		local parts: { Node }
 		if state.problem then
-			table.insert(parts, ui.node("card", { key = "body", icon = "warn", head = "Nothing to show", tone = "error" }, {
-				ui.text({ ui.span(state.problem, "muted") }),
-			}))
+			parts = {
+				ui.node("empty", { key = "problem", tone = "warning", title = "Nothing to show", text = state.problem }, {
+					ui.button("Look again", { key = "again", icon = "repeat", keys = { "r" }, actions = { click = "refresh" } }),
+				}),
+			}
 		elseif next(state.commits) == nil then
-			table.insert(parts, ui.node("shimmer", { key = "body", text = "Reading the repositories…" }))
+			parts = { el("div", { key = "reading", class = "cm-reading" }, { ui.node("shimmer", { key = "text", text = "Reading the repositories…" }) }) }
 		else
-			table.insert(parts, nav(state))
-			local wide = cx.cols >= WIDE_COLS
-			local listProps: { [string]: any } = { key = "list", gap = "sm" }
-			if wide then
-				listProps.grow, listProps.basis = 3, 0
-			end
-			local list = ui.node("col", listProps, { bar(state), commits_table(state) })
-			if wide then
-				table.insert(parts, ui.node("row", { key = "body", gap = "lg", align = "stretch" }, { list, detail_view(state, true) }))
-			else
-				table.insert(parts, ui.node("col", { key = "body", gap = "lg" }, { list, detail_view(state, false) }))
-			end
+			local dir = if cx.cols >= WIDE_COLS then "row" else "col"
+			-- Side by side, the details start as wide as the git view's.
+			local share = math.clamp(DETAIL_COLS / cx.cols, 0.2, 0.45)
+			parts = {
+				tools(state),
+				ui.node("split", {
+					key = "split",
+					role = "commits.split",
+					grow = 1,
+					dir = dir,
+					sizes = state.sizes[dir] or (if dir == "row" then { 1 - share, share } else { 0.55, 0.45 }),
+					min = if dir == "row" then { "46ch", "30ch" } else { "8lines", "8lines" },
+				}, { commit_list(state), detail_view(state) }),
+			}
 		end
-		return { main = ui.node("col", { gap = "lg" }, parts), dock = legend(state) }
+		return { main = ui.node("col", { role = "commits.main" }, parts) }
 	end,
 
 	key = function(state: State, key: Key, cx: BlockCx): boolean?
@@ -1046,6 +1581,9 @@ tern.block.define("log", {
 		end
 		local k = key.text or key.name
 		local i = index_of(state)
+		if state.picking then
+			return pick_key(state, key)
+		end
 		if state.searching then
 			if key.name == "escape" then
 				set_query(state, "")
@@ -1053,7 +1591,7 @@ tern.block.define("log", {
 			elseif key.name == "enter" then
 				focus_search(state, false)
 			elseif key.name == "backspace" then
-				set_query(state, (string.gsub(state.query, "[%z\1-\127\194-\244][\128-\191]*$", "")))
+				set_query(state, without_last(state.query))
 			elseif key.name == "up" then
 				move(state, i - 1)
 			elseif key.name == "down" then
@@ -1081,6 +1619,8 @@ tern.block.define("log", {
 			show_in_git(state, find_commit(state, state.selected))
 		elseif k == "/" then
 			focus_search(state, true)
+		elseif k == "p" then
+			open_picker(state, true)
 		elseif key.name == "escape" and state.query ~= "" then
 			set_query(state, "")
 		elseif key.name == "tab" then
@@ -1105,22 +1645,28 @@ tern.block.define("log", {
 	end,
 
 	event = function(state: State, ev: UiEvent, cx: BlockCx)
-		local item = if type(ev.item) == "string" then ev.item else nil
-		if (ev.ev == "select" or ev.ev == "activate") and ev.id == TABLE_ID and item then
-			select_commit(state, item)
+		-- The commit of the row the event is from, if it is from one.
+		local row = if type(ev.id) == "string" and string.sub(ev.id, 1, #ROWS_ID + 1) == ROWS_ID .. "."
+			then state.rowKeys[string.sub(ev.id, #ROWS_ID + 2)]
+			else nil
+		if (ev.ev == "select" or ev.ev == "activate") and row then
+			select_commit(state, row)
 			if ev.ev == "activate" then
-				show_in_git(state, find_commit(state, item))
+				show_in_git(state, find_commit(state, row))
 			end
-		elseif ev.ev == "select" and ev.id == NAV_ID and item then
-			state.tab = item
-			refilter(state)
-			if index_of(state) == 0 then
-				move(state, 1)
-			end
+		elseif ev.ev == "select" and type(ev.id) == "string" and string.sub(ev.id, -#TREE_END) == TREE_END then
+			state.tree = ev.item == "tree"
+		elseif ev.ev == "toggle" and ev.id == PICKER_ID then
+			open_picker(state, ev.open == true)
+		elseif ev.ev == "change" and ev.id == PICKER_ID and type(ev.value) == "string" then
+			pick(state, ev.value)
+		elseif ev.ev == "change" and ev.id == SPLIT_ID and type(ev.value) == "table" then
+			state.sizes[if cx.cols >= WIDE_COLS then "row" else "col"] = ev.value
 		elseif ev.ev == "focus" and ev.id == SEARCH_ID then
 			focus_search(state, true)
 		elseif ev.ev == "action" then
 			local act = ev.act
+			local d = state.detail
 			if act == "clear" and ev.id == SEARCH_ID then
 				set_query(state, "")
 			elseif act == "refresh" then
@@ -1129,12 +1675,28 @@ tern.block.define("log", {
 			elseif act == "fetch" then
 				fetch_all(state)
 			elseif act == "show-in-git" then
-				show_in_git(state, find_commit(state, item or state.selected))
+				show_in_git(state, find_commit(state, row or state.selected))
 			elseif act == "copy-sha" then
-				local c = find_commit(state, item or state.selected)
+				local c = find_commit(state, row or state.selected)
 				if c then
 					cx:copy(c.sha)
+					cx:toast("success", "Copied " .. c.short)
 				end
+			elseif act == "parent" then
+				local c = find_commit(state, state.selected)
+				for i, shown in state.shown do
+					if c and shown.repo == c.repo and shown.sha == ev.value then
+						move(state, i)
+						return
+					end
+				end
+				cx:toast("info", "That commit is not in this list", "Show in Git has the whole history.")
+			elseif act == "more" and d then
+				d.more = not d.more
+			elseif act == "folder" and d and type(ev.value) == "string" then
+				d.shut[ev.value] = not d.shut[ev.value]
+			elseif act == "file" and d and type(ev.value) == "string" then
+				d.file = if d.file ~= ev.value then ev.value else nil
 			end
 		end
 	end,
@@ -1149,6 +1711,8 @@ tern.block.define("log", {
 			tab = state.tab,
 			query = state.query,
 			selected = state.selected or tern.json.null,
+			sizes = state.sizes,
+			tree = state.tree,
 		}
 	end,
 })

@@ -43,7 +43,9 @@ It signs in with the GitHub CLI (`gh auth login`). Live logs of running jobs als
 
 ### Commits
 
-**Open all commits** in the palette opens it in a tab, for the outermost repo holding the tab's folder and every repo nested in it, or for every repo in a plain folder of clones. **Commits settings** in the palette sets how often the repos are read (at most once every 2 seconds per repo), how many commits each shows, how deep to look for nested repos, which folders to skip and which repos to hide. It only runs local git, except **Fetch**.
+**Open all commits** in the palette opens it in a tab, for the outermost repo holding the tab's folder and every repo nested in it, or for every repo in a plain folder of clones. It looks like Tern's own git view: the picker at the top left (or `p`) shows one repo with its branches and merges, or all of them with a lane each. **Commits settings** in the palette sets how often the repos are read (at most once every 2 seconds per repo), how many commits each shows, how deep to look for nested repos, which folders to skip and which repos to hide.
+
+It reads the repos with local git. Only two things go online: **Fetch**, and the authors' pictures, which come from GitHub (through the GitHub CLI's sign-in) or Gravatar and are kept for a week.
 
 ## Releasing
 

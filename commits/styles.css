@@ -1,2 +1,832 @@
-/* Tern's tab strip cuts off the tabs that don't fit; a folder of clones has more repositories than one line holds. */
-.sf-tabs[data-role="commits.nav"] { flex-wrap: wrap; }
+/* The look of Tern's own git view: its row, column and chip sizes, and its lane colors, which no variable offers to
+   plugins. Everything else is colored through the theme's variables. */
+
+/* The pane's padding, which its own git view does without. */
+.tv-cover:has(> .sf-main[data-role='commits.main']) {
+	inset: 0;
+}
+.sf-main[data-role='commits.main'] {
+	padding: 0;
+	gap: 0;
+	overflow: hidden;
+	--cm-line: 2px;
+	--cm-names: 180px;
+	--lane-0: light-dark(#3d6fff, #5b8dff);
+	--lane-1: light-dark(#a86af4, #b98cff);
+	--lane-2: light-dark(#2fae74, #3ecf8e);
+	--lane-3: light-dark(#e8552d, #ff7a4d);
+	--lane-4: light-dark(#16a3c4, #35c7e6);
+	--lane-5: light-dark(#d98a0b, #f5b13d);
+	--lane-6: light-dark(#e0457b, #ff6b9e);
+	--lane-7: light-dark(#5b8c2a, #8fcf4f);
+	--lane-8: light-dark(#7c5cff, #9d86ff);
+	--lane-9: light-dark(#b0703a, #d99a62);
+
+	.l0 { --lc: var(--lane-0); }
+	.l1 { --lc: var(--lane-1); }
+	.l2 { --lc: var(--lane-2); }
+	.l3 { --lc: var(--lane-3); }
+	.l4 { --lc: var(--lane-4); }
+	.l5 { --lc: var(--lane-5); }
+	.l6 { --lc: var(--lane-6); }
+	.l7 { --lc: var(--lane-7); }
+	.l8 { --lc: var(--lane-8); }
+	.l9 { --lc: var(--lane-9); }
+
+	> .sf-empty,
+	> .cm-reading {
+		margin: 48px auto;
+	}
+	.sf-icon svg {
+		width: 100%;
+		height: 100%;
+	}
+}
+
+/* Toolbar */
+
+.cm-tools {
+	position: relative;
+	z-index: 5;
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	height: 34px;
+	padding: 0 8px;
+	box-shadow: inset 0 -1px 0 var(--l1);
+
+	.sf-select {
+		align-self: center;
+	}
+	.sf-button {
+		align-self: center;
+		color: var(--t3);
+	}
+}
+.cm-branch {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	min-width: 0;
+	padding: 0 6px;
+	font: 500 12px/22px var(--sans);
+	color: var(--t2);
+
+	.sf-icon {
+		width: 13px;
+		height: 13px;
+		color: var(--t3);
+	}
+	.nm {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+}
+.cm-notes {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	justify-content: flex-end;
+	gap: 12px;
+	padding-right: 4px;
+	overflow: hidden;
+}
+.cm-note {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font: 11px/22px var(--sans);
+	font-variant-numeric: tabular-nums;
+	color: var(--t3);
+
+	&.in { color: var(--accent-ink); }
+	&.warn { color: var(--warn-ink); }
+	&.bad { color: var(--bad-ink); }
+}
+
+/* The list and the details side by side, edge to edge */
+
+.sf-split[data-role='commits.split'] {
+	/* As tall as the pane, so its panes scroll on their own; without `overflow` it keeps its content's height. */
+	flex: 1 1 0;
+	min-height: 0;
+	overflow: hidden;
+
+	> .sf-split-box {
+		border-radius: 0;
+		box-shadow: none;
+		background: transparent;
+	}
+	> .sf-split-box > .sf-split-pane > .sf-split-body {
+		padding: 0;
+		gap: 0;
+		overflow: hidden;
+	}
+}
+
+.cm-list {
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+	container-type: inline-size;
+	font: 13px/16px var(--sans);
+	--cm-lanes: max(60px, calc(34px + (var(--n) - 1) * var(--pitch)));
+
+	&.cm-p18 { --pitch: 18px; }
+	&.cm-p14 { --pitch: 14px; }
+	&.cm-p11 { --pitch: 11px; }
+	&.cm-p8 { --pitch: 8px; }
+	&.cm-n1 { --n: 1; }
+	&.cm-n2 { --n: 2; }
+	&.cm-n3 { --n: 3; }
+	&.cm-n4 { --n: 4; }
+	&.cm-n5 { --n: 5; }
+	&.cm-n6 { --n: 6; }
+	&.cm-n7 { --n: 7; }
+	&.cm-n8 { --n: 8; }
+	&.cm-n9 { --n: 9; }
+	&.cm-n10 { --n: 10; }
+	&.cm-n11 { --n: 11; }
+	&.cm-n12 { --n: 12; }
+	&.cm-n13 { --n: 13; }
+	&.cm-n14 { --n: 14; }
+	&.cm-n15 { --n: 15; }
+	&.cm-n16 { --n: 16; }
+	&.cm-n17 { --n: 17; }
+	&.cm-n18 { --n: 18; }
+	&.cm-n19 { --n: 19; }
+	&.cm-n20 { --n: 20; }
+	&.cm-n21 { --n: 21; }
+	&.cm-n22 { --n: 22; }
+	&.cm-n23 { --n: 23; }
+	&.cm-n24 { --n: 24; }
+	&.cm-n25 { --n: 25; }
+	&.cm-n26 { --n: 26; }
+
+	> .sf-input[data-role='commits.find'] {
+		flex: none;
+		height: 28px;
+		margin: 8px 10px 4px;
+		border-radius: var(--ctl-r);
+		background: var(--bg-1);
+	}
+}
+
+/* Columns */
+
+.cm-names {
+	width: var(--cm-names);
+	flex: none;
+}
+.cm-lanes {
+	width: var(--cm-lanes);
+	flex: none;
+}
+.cm-msg {
+	flex: 1 1 0;
+	min-width: 120px;
+}
+.cm-author {
+	width: 150px;
+	flex: none;
+}
+.cm-date {
+	width: 96px;
+	flex: none;
+}
+.cm-sha {
+	width: 78px;
+	flex: none;
+}
+
+.cm-head {
+	position: relative;
+	flex: none;
+	display: flex;
+	height: 28px;
+	box-shadow: inset 0 -1px 0 var(--l2);
+}
+.cm-h {
+	position: relative;
+	display: flex;
+	align-items: center;
+	padding: 0 10px;
+	overflow: hidden;
+	white-space: nowrap;
+	font: 500 11px/1 var(--sans);
+	letter-spacing: 0.01em;
+	color: var(--t3);
+
+	&.cm-names { padding-left: 14px; }
+	&.cm-lanes { padding: 0 8px; }
+	&.cm-names::after,
+	&.cm-lanes::after,
+	&.cm-msg::after {
+		content: '';
+		position: absolute;
+		top: 8px;
+		bottom: 8px;
+		right: 4px;
+		width: 1px;
+		background: var(--l3);
+	}
+}
+
+/* Rows */
+
+.sf-scroll[data-role='commits.rows'],
+.sf-scroll[data-role='commits.detail'] {
+	min-height: 0;
+}
+.cm-rows {
+	position: relative;
+	flex: none;
+}
+.cm-row {
+	position: relative;
+	display: flex;
+	align-items: stretch;
+	height: 24px;
+	cursor: default;
+	color: var(--t1);
+
+	&::before {
+		content: '';
+		position: absolute;
+		inset: 1px 6px;
+		border-radius: var(--row-r, 6px);
+		pointer-events: none;
+	}
+	&:hover::before { background: var(--fill-2); }
+	&.sel::before { background: var(--fill-3); }
+}
+.cm-c {
+	position: relative;
+	display: flex;
+	align-items: center;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+
+	&.cm-names { padding: 0 0 0 8px; }
+	&.cm-lanes { overflow: visible; }
+	&.cm-msg {
+		padding: 0 12px 0 10px;
+
+		&::before {
+			content: '';
+			position: absolute;
+			left: 0;
+			top: 3px;
+			bottom: 3px;
+			width: var(--cm-line);
+			background: var(--lc);
+		}
+	}
+	&.cm-author {
+		gap: 6px;
+		padding: 0 10px;
+		font-size: 12px;
+		color: var(--t2);
+
+		.nm {
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+	}
+	&.cm-date {
+		padding: 0 10px;
+		font-size: 12px;
+		font-variant-numeric: tabular-nums;
+		color: var(--t3);
+	}
+	&.cm-sha {
+		padding: 0 12px 0 10px;
+		font: 11px var(--sans);
+		font-variant-numeric: tabular-nums;
+		color: var(--t3);
+	}
+}
+.cm-row.sel :is(.cm-date, .cm-sha) {
+	color: var(--t2);
+}
+.cm-subj {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.cm-sum {
+	flex: 1 1 0;
+	min-width: 0;
+	padding-left: 8px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	color: var(--t3);
+}
+.cm-repo {
+	min-width: 0;
+	padding: 0 6px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	font-size: 12px;
+	color: var(--t3);
+}
+.cm-sync {
+	flex: none;
+	height: 16px;
+	margin-right: 8px;
+	padding: 0 6px;
+	border-radius: 999px;
+	font: 500 11px/16px var(--sans);
+
+	&.in {
+		color: var(--accent-ink);
+		background: var(--accent-tint);
+	}
+	&.out {
+		color: var(--warn-ink);
+		background: var(--warn-tint);
+	}
+}
+
+/* Branch and tag names */
+
+.cm-link {
+	flex: 1 1 0;
+	min-width: 0;
+	height: 1px;
+	margin-left: 4px;
+	background: light-dark(rgb(from var(--lc) r g b / 28%), rgb(from var(--lc) r g b / 34%));
+}
+.cm-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex: 0 1 auto;
+	min-width: 0;
+	height: 18px;
+	padding: 0 6px 0 5px;
+	border-radius: 5px;
+	font: 500 11px/1 var(--sans);
+	white-space: nowrap;
+	color: var(--t1);
+	background: rgb(from var(--lc) r g b / 10%);
+	box-shadow: inset 0 0 0 1px rgb(from var(--lc) r g b / 26%);
+
+	& + .cm-chip { margin-left: 4px; }
+	.nm {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		line-height: 14px;
+	}
+	.sf-icon {
+		flex: none;
+		width: 11px;
+		height: 11px;
+		color: var(--lc);
+	}
+	&.head {
+		color: #fff;
+		background: var(--lc);
+		box-shadow: none;
+
+		.sf-icon { color: #fff; }
+	}
+	&.remote,
+	&.repo,
+	&.more {
+		color: var(--t2);
+		background: var(--fill-2);
+		box-shadow: inset 0 0 0 1px var(--l2);
+
+		.sf-icon { color: var(--t3); }
+	}
+	&.more {
+		flex: none;
+		padding: 0 6px;
+	}
+	&.tag {
+		background: rgb(from var(--lane-5) r g b / 10%);
+		box-shadow: inset 0 0 0 1px rgb(from var(--lane-5) r g b / 30%);
+
+		.sf-icon { color: var(--warn-ink); }
+	}
+}
+
+/* The graph over the rows */
+
+.cm-graph {
+	position: absolute;
+	top: 0;
+	left: var(--cm-names);
+	width: var(--cm-lanes);
+	overflow: hidden;
+	pointer-events: none;
+
+	.sf-image {
+		width: max-content;
+		pointer-events: none;
+	}
+	.sf-img-card { display: none; }
+	.sf-img-svg {
+		display: block;
+		max-width: none;
+		/* Tern puts a light plate behind pictures it finds too dark to see, in a scoped rule that wins a tie. */
+		border-radius: 0 !important;
+		background: none !important;
+		filter: none !important;
+	}
+	.line {
+		fill: none;
+		stroke: var(--lc);
+		stroke-width: 2;
+	}
+	.link {
+		fill: none;
+		stroke: var(--lc);
+		stroke-width: 1;
+		stroke-opacity: 0.34;
+	}
+	.dot { fill: var(--lc); }
+	.merge {
+		fill: var(--bg-3);
+		stroke: var(--lc);
+		stroke-width: 2;
+	}
+}
+.cm-face {
+	position: absolute;
+	top: 4px;
+	left: calc(9px + var(--i) * var(--pitch));
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	box-shadow: 0 0 0 2px var(--lc);
+
+	&.cm-i0 { --i: 0; }
+	&.cm-i1 { --i: 1; }
+	&.cm-i2 { --i: 2; }
+	&.cm-i3 { --i: 3; }
+	&.cm-i4 { --i: 4; }
+	&.cm-i5 { --i: 5; }
+	&.cm-i6 { --i: 6; }
+	&.cm-i7 { --i: 7; }
+	&.cm-i8 { --i: 8; }
+	&.cm-i9 { --i: 9; }
+	&.cm-i10 { --i: 10; }
+	&.cm-i11 { --i: 11; }
+	&.cm-i12 { --i: 12; }
+	&.cm-i13 { --i: 13; }
+	&.cm-i14 { --i: 14; }
+	&.cm-i15 { --i: 15; }
+	&.cm-i16 { --i: 16; }
+	&.cm-i17 { --i: 17; }
+	&.cm-i18 { --i: 18; }
+	&.cm-i19 { --i: 19; }
+	&.cm-i20 { --i: 20; }
+	&.cm-i21 { --i: 21; }
+	&.cm-i22 { --i: 22; }
+	&.cm-i23 { --i: 23; }
+	&.cm-i24 { --i: 24; }
+	&.cm-i25 { --i: 25; }
+}
+
+/* Authors' pictures */
+
+.cm-pic {
+	flex: none;
+	display: block;
+	width: 16px;
+	height: 16px;
+	overflow: hidden;
+	border-radius: 50%;
+	background: var(--fill-3);
+
+	&.md {
+		width: 28px;
+		height: 28px;
+	}
+	/* The row takes the click, not the picture's zoom. */
+	.sf-image {
+		width: 100%;
+		height: 100%;
+		pointer-events: none;
+	}
+	.sf-img-frame {
+		width: 100%;
+		height: 100%;
+		border-radius: 50%;
+		box-shadow: none;
+		object-fit: cover;
+	}
+	.sf-img-card { display: none; }
+}
+
+/* The selected commit's details */
+
+.cm-detail {
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+	background: var(--fill-1);
+	font: 13px/16px var(--sans);
+	color: var(--t2);
+
+	b { font-weight: 500; }
+}
+.cm-dhead {
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	height: 36px;
+	padding: 0 8px 0 12px;
+	box-shadow: inset 0 -1px 0 var(--l1);
+
+	.t {
+		font-weight: 500;
+		color: var(--t1);
+	}
+	.sf-button {
+		margin-left: auto;
+		align-self: center;
+	}
+}
+.cm-pill {
+	flex: none;
+	padding: 0 6px;
+	border-radius: 5px;
+	font: 11px/18px var(--sans);
+	font-variant-numeric: tabular-nums;
+	color: var(--t3);
+	background: var(--fill-2);
+}
+.cm-sec {
+	flex: none;
+	padding: 10px 12px;
+	box-shadow: inset 0 -1px 0 var(--l1);
+}
+.cm-chips {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+	margin-bottom: 8px;
+
+	.cm-chip {
+		height: 20px;
+		margin-left: 0;
+		max-width: 100%;
+	}
+	.cm-sync { margin: 0 0 0 2px; }
+}
+.cm-subject {
+	font: 550 15px/20px var(--sans);
+	letter-spacing: -0.01em;
+	color: var(--t1);
+	overflow-wrap: anywhere;
+}
+.cm-body {
+	margin-top: 8px;
+	padding: 8px 10px;
+	border-radius: 8px;
+	background: var(--bg-1);
+	font: 12px/18px var(--sans);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+
+	&.cut {
+		max-height: 168px;
+		overflow: hidden;
+		mask-image: linear-gradient(#000 calc(100% - 32px), transparent);
+	}
+}
+.cm-more {
+	width: max-content;
+	font: 500 12px/20px var(--sans);
+	color: var(--accent-ink);
+}
+.cm-who {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+.cm-whom {
+	min-width: 0;
+
+	.nm {
+		display: flex;
+		gap: 8px;
+		white-space: nowrap;
+
+		b { color: var(--t1); }
+		span {
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			font-size: 12px;
+			color: var(--t3);
+		}
+	}
+	.when {
+		font: 11px/15px var(--sans);
+		color: var(--t3);
+	}
+}
+.cm-kv {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-height: 24px;
+
+	.k {
+		flex: none;
+		width: 48px;
+		font-size: 12px;
+		color: var(--t3);
+	}
+	.v {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-size: 11px;
+		font-variant-numeric: tabular-nums;
+	}
+	.chips {
+		display: flex;
+		gap: 4px;
+	}
+	.sf-button { align-self: center; }
+}
+.cm-parent {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	height: 20px;
+	padding: 0 7px 0 5px;
+	border-radius: 5px;
+	font: 500 11px/20px var(--sans);
+	color: var(--t1);
+	background: var(--accent-tint);
+
+	&:hover { background: var(--accent-tint-strong); }
+	.sf-icon {
+		width: 11px;
+		height: 11px;
+		color: var(--accent-ink);
+	}
+}
+
+/* Changed files */
+
+.cm-fhead {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	height: 24px;
+
+	.t {
+		font-weight: 550;
+		color: var(--t1);
+	}
+	.sf-tabs {
+		margin-left: auto;
+		height: 24px;
+
+		.sf-tab {
+			gap: 5px;
+			height: 24px;
+			font-size: 12px;
+		}
+		svg {
+			width: 13px;
+			height: 13px;
+		}
+	}
+}
+.cm-facts {
+	display: flex;
+	gap: 10px;
+	margin: 4px 0 6px;
+	font-size: 12px;
+	color: var(--t3);
+
+	.cm-stat { margin-left: auto; }
+	.A b { color: var(--ok-ink); }
+	.M b, .R b, .C b, .T b { color: var(--warn-ink); }
+	.D b { color: var(--bad-ink); }
+}
+.cm-stat {
+	flex: none;
+	display: inline-flex;
+	gap: 6px;
+	font: 500 11px/16px var(--sans);
+	font-variant-numeric: tabular-nums;
+	color: var(--t3);
+
+	.a { color: var(--ok-ink); }
+	.d { color: var(--bad-ink); }
+}
+.cm-frows { margin: 0 -6px; }
+.cm-frow {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	height: 24px;
+	padding: 0 6px 0 calc(6px + var(--d) * 14px);
+	border-radius: var(--row-r, 6px);
+	color: var(--t1);
+
+	&:hover { background: var(--fill-2); }
+	&.sel { background: var(--fill-3); }
+	.nm {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		-stencil-ellipsis-at: path;
+		white-space: nowrap;
+	}
+	.n {
+		font-size: 11px;
+		color: var(--t3);
+	}
+	&.folder {
+		gap: 5px;
+		font-weight: 500;
+		color: var(--t2);
+
+		.sf-icon {
+			flex: none;
+			width: 13px;
+			height: 13px;
+			color: var(--t3);
+		}
+	}
+	&.cm-d0 { --d: 0; }
+	&.cm-d1 { --d: 1; }
+	&.cm-d2 { --d: 2; }
+	&.cm-d3 { --d: 3; }
+	&.cm-d4 { --d: 4; }
+	&.cm-d5 { --d: 5; }
+	&.cm-d6 { --d: 6; }
+	&.cm-d7 { --d: 7; }
+	&.cm-d8 { --d: 8; }
+	&.cm-d9 { --d: 9; }
+}
+.cm-st {
+	flex: none;
+	width: 15px;
+	height: 15px;
+	border-radius: 4px;
+	font: 600 10px/15px var(--sans);
+	text-align: center;
+	color: var(--warn-ink);
+	background: var(--warn-tint);
+
+	&.A {
+		color: var(--ok-ink);
+		background: var(--ok-tint);
+	}
+	&.D {
+		color: var(--bad-ink);
+		background: var(--bad-tint);
+	}
+}
+.cm-quiet {
+	font-size: 12px;
+	color: var(--t3);
+}
+.cm-diff { box-shadow: none; }
+
+/* A narrow list gives up its columns from the right, so the messages stay readable. Last, to win over the rules above. */
+
+@container (width < 820px) {
+	.cm-sha { display: none; }
+	.cm-author { width: 110px; }
+}
+@container (width < 700px) {
+	.cm-c.cm-author { width: 36px; }
+	.cm-h.cm-author {
+		width: 36px;
+		color: transparent;
+	}
+	.cm-author .nm { display: none; }
+	.cm-date { width: 76px; }
+}
+@container (width < 600px) {
+	.cm-names { width: 120px; }
+	.cm-graph { left: 120px; }
+	.cm-date { display: none; }
+}
