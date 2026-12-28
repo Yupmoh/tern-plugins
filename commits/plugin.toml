@@ -6,6 +6,7 @@ description = "Every repository under a folder in one commit list: nested repos 
 icon = "git-commit"
 host = "host.luau"
 window = "window.luau"
+styles = ["styles.css"]
 
 [[blocks]]
 id = "log"

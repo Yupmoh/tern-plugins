@@ -1,6 +1,7 @@
 --!strict
 -- The `log` block: the commits of every repository under the tab's folder in one list, newest first. A monorepo of
--- nested clones and submodules (a root repo, a server with its submodules, a client) reads as one history.
+-- nested clones and submodules (a root repo, a server with its submodules, a client) reads as one history, and so
+-- does a plain folder of clones.
 --
 -- Each repository's HEAD and its upstream are read with the local git on a timer, so commits on the upstream that
 -- HEAD lacks show as "Not pulled" and commits HEAD has that the upstream lacks as "Not pushed". Only Fetch talks to
@@ -8,16 +9,21 @@
 -- commit in Tern's own git view of its repository.
 --
 -- Settings, kept in kv and changed with the palette's "Commits settings": `interval` (seconds between reads, 0 for
--- none), `per_repo` (commits read from each repository), `depth` (how deep under the root nested repositories are
--- looked for), `skip` (folder names never searched) and `hidden` (repositories left out, by their label). The block
--- writes the labels it found to `found`, for the settings to offer.
+-- none; many repositories are read less often, see REPO_S), `per_repo` (commits read from each repository), `depth`
+-- (how deep under the root nested repositories are looked for), `skip` (folder names never searched) and `hidden`
+-- (repositories left out, by their label). The block writes the labels it found to `found`, for the settings to offer.
 --
 -- Keys: ↑/↓ (k/j) move, ⏎ shows in Git, / searches, Tab/⇧Tab ([/]) switch repository, c copies the SHA,
 -- f fetches, r rereads.
 
 local ui = tern.ui
+local root_of = require("./root")
 
 local DEFAULT_INTERVAL_S = 15
+-- A read runs several git processes per repository: READS repositories are read at once, and reads are at least
+-- REPO_S seconds per repository apart.
+local READS = 6
+local REPO_S = 2
 local SCAN_S = 300
 local DEFAULT_PER_REPO = 150
 local DEFAULT_DEPTH = 4
@@ -25,16 +31,30 @@ local SHOWN_MAX = 400
 local PATCH_MAX = 200 * 1024
 local WIDE_COLS = 110
 local TITLE = "Commits"
-local TERN_EXES = { "/Applications/Tern.app/Contents/MacOS/tern", "/usr/local/bin/tern", "/opt/homebrew/bin/tern", "/usr/bin/tern" }
-local ENV = {
-	PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+local WINDOWS = tern.runtime.os == "windows"
+-- Windows has no sh or find of its own: Git for Windows brings both, and its sh puts git, sed and head on PATH.
+local GIT_HOME = (tern.getenv("ProgramFiles") or "C:/Program Files") .. "/Git"
+local SH = if WINDOWS then GIT_HOME .. "/bin/sh.exe" else "/bin/sh"
+local FIND = if WINDOWS then GIT_HOME .. "/usr/bin/find.exe" else "/usr/bin/find"
+local TERN_EXES = if WINDOWS
+	then { (tern.getenv("LOCALAPPDATA") or "") .. "/Programs/Tern/tern.com" }
+	else { "/Applications/Tern.app/Contents/MacOS/tern", "/usr/local/bin/tern", "/opt/homebrew/bin/tern", "/usr/bin/tern" }
+local ENV: { [string]: string } = {
 	GIT_OPTIONAL_LOCKS = "0",
 	GIT_TERMINAL_PROMPT = "0",
 	GIT_SSH_COMMAND = "ssh -o BatchMode=yes -o ConnectTimeout=15",
 }
+if not WINDOWS then
+	ENV.PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+end
 -- Folders never searched for nested repositories.
 local DEFAULT_SKIP = { "node_modules", ".build", "build", "dist", "target", "Library", "Temp", "obj", ".venv", "vendor", "Pods", "DerivedData" }
 local SEP = string.char(31)
+
+-- `path` with "/" between its parts, which git, sh and Tern also take on Windows.
+local function norm(path: string): string
+	return if WINDOWS then (string.gsub(path, "\\", "/")) else path
+end
 
 -- Settings ---------------------------------------------------------------------------------------------------
 
@@ -84,12 +104,14 @@ local function first_existing(paths: { string }): string
 	return paths[1]
 end
 
--- The session daemon's socket, which `tern ctl` reaches a pane's window through: `$TERN_DAEMON_SOCKET`, else
--- `daemon.sock` in Tern's runtime or settings folder.
+-- The session daemon's socket, which `tern ctl` reaches a pane's window through: `$TERN_DAEMON_SOCKET`, else the
+-- user's named pipe on Windows and `daemon.sock` in Tern's runtime or settings folder elsewhere.
 local function daemon_socket(): string
 	local set = tern.getenv("TERN_DAEMON_SOCKET")
 	if set and set ~= "" then
 		return set
+	elseif WINDOWS then
+		return "\\\\.\\pipe\\tern-" .. (tern.getenv("USERNAME") or "")
 	end
 	local home = tern.getenv("HOME") or ""
 	local candidates: { string } = {}
@@ -124,7 +146,7 @@ local NAV_ID = "main.nav"
 local READ_LOG = [[
 cd "$1" || exit 3
 b=$(git symbolic-ref -q --short HEAD)
-u=$(git rev-parse -q --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)
+u=$(git rev-parse -q --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || u=
 printf 'B\037%s\037%s\n' "$b" "$u"
 revs=HEAD
 if [ -n "$u" ]; then
@@ -229,7 +251,7 @@ local function alive(state: State): boolean
 end
 
 local function sh(script: string, args: { string }, timeout_ms: number, done: (ProcessResult) -> ())
-	local argv: { string } = { "/bin/sh", "-c", script, "sh" }
+	local argv: { string } = { SH, "-c", script, "sh" }
 	for _, a in args do
 		table.insert(argv, a)
 	end
@@ -421,8 +443,14 @@ local function read_logs(state: State)
 		return
 	end
 	state.loading = true
-	state.pending = #state.repos
-	for _, repo in state.repos do
+	local repos, last = state.repos, 0
+	state.pending = #repos
+	local function read_next()
+		last += 1
+		local repo = repos[last]
+		if not repo then
+			return
+		end
 		sh(READ_LOG, { repo.path, tostring(per_repo()) }, 20000, function(r: ProcessResult)
 			if not alive(state) then
 				return
@@ -436,26 +464,14 @@ local function read_logs(state: State)
 			state.pending -= 1
 			if state.pending <= 0 then
 				finish_read(state)
+			else
+				read_next()
 			end
 		end)
 	end
-end
-
--- The outermost repository holding `dir`: nested clones and submodules belong to it.
-local function outermost(dir: string): string?
-	local found: string? = nil
-	local at = string.gsub(dir, "/+$", "")
-	while at ~= "" do
-		if tern.fs.exists(at .. "/.git") then
-			found = at
-		end
-		local parent = string.match(at, "^(.*)/[^/]*$")
-		if parent == nil or parent == at then
-			break
-		end
-		at = parent
+	for _ = 1, READS do
+		read_next()
 	end
-	return found
 end
 
 local function label_of(root: string, path: string): (string, string)
@@ -463,7 +479,7 @@ local function label_of(root: string, path: string): (string, string)
 		local name = string.match(root, "[^/]+$") or root
 		return name, name
 	end
-	local rel = string.sub(path, #root + 2)
+	local rel = string.gsub(string.sub(path, #root + 1), "^/", "")
 	return rel, string.match(rel, "[^/]+$") or rel
 end
 
@@ -476,7 +492,7 @@ local function scan(state: State)
 	state.scanning = true
 	local skip = list_setting("skip", DEFAULT_SKIP)
 	state.scanKey = scan_key()
-	local argv: { string } = { "/usr/bin/find", root, "-maxdepth", tostring(depth()) }
+	local argv: { string } = { FIND, root, "-maxdepth", tostring(depth()) }
 	if #skip > 0 then
 		table.insert(argv, "(")
 		for i, name in skip do
@@ -515,14 +531,24 @@ local function scan(state: State)
 			return a < b
 		end)
 		local hidden = list_setting("hidden", {})
+		local times: { [string]: number } = {}
+		for _, path in paths do
+			local _, label = label_of(root, path)
+			times[label] = (times[label] or 0) + 1
+		end
 		local found: { string } = {}
 		local repos: { Repo } = {}
 		for _, path in paths do
 			local name, label = label_of(root, path)
+			-- Clones that share a folder name go by their path, so each can be told apart and hidden alone.
+			if times[label] > 1 then
+				label = name
+			end
 			table.insert(found, label)
 			if not table.find(hidden, label) then
-				local kept = find_repo(state, path)
-				table.insert(repos, kept or { path = path, name = name, label = label })
+				local repo: Repo = find_repo(state, path) or { path = path, name = name, label = label }
+				repo.label = label
+				table.insert(repos, repo)
 			end
 		end
 		-- What "Commits settings" offers to hide: this scan's repositories, plus those hidden in other folders.
@@ -546,7 +572,9 @@ local function scan(state: State)
 			state.tab = "all"
 		end
 		if #repos == 0 then
-			state.problem = "No git repository in " .. root
+			state.problem = if result.timed_out
+				then "Looking for repositories in " .. root .. " took over 15 seconds. Open Commits in a folder closer to them."
+				else "No git repository in " .. root
 			state.cx:render()
 			return
 		end
@@ -569,7 +597,7 @@ local function poll(state: State)
 	end
 	local seconds = interval_s()
 	-- With reads off, the timer only checks every 30 s whether they were turned back on.
-	state.timer = tern.timer((if seconds > 0 then seconds else 30) * 1000, function()
+	state.timer = tern.timer((if seconds > 0 then math.max(seconds, #state.repos * REPO_S) else 30) * 1000, function()
 		if not alive(state) then
 			return
 		end
@@ -622,7 +650,7 @@ local function git_blocks_beside(out: string, pane: number): { { id: number, rep
 			if mine then
 				for _, b in tab.blocks or {} do
 					if type(b.git) == "string" and type(b.id) == "number" then
-						table.insert(found, { id = b.id, repo = b.git })
+						table.insert(found, { id = b.id, repo = norm(b.git) })
 					end
 				end
 			end
@@ -674,7 +702,7 @@ local function show_in_git(state: State, c: Commit?)
 				open()
 				return
 			end
-			local argv: { string } = { "/bin/sh", "-c", 'exe="$1"; shift; for id in "$@"; do "$exe" close "$id"; done', "sh", exe }
+			local argv: { string } = { SH, "-c", 'exe="$1"; shift; for id in "$@"; do "$exe" close "$id"; done', "sh", exe }
 			for _, id in stale do
 				table.insert(argv, id)
 			end
@@ -739,7 +767,7 @@ local function nav(state: State): Node
 		local incoming = counts(state, repo.path)
 		table.insert(items, { id = repo.path, label = label(repo.label, incoming) })
 	end
-	return ui.node("tabs", { key = "nav", active = state.tab, items = items })
+	return ui.node("tabs", { key = "nav", role = "commits.nav", active = state.tab, items = items })
 end
 
 local function bar(state: State): Node
@@ -953,7 +981,7 @@ tern.block.define("log", {
 		local start = args[1] or (if type(kept.root) == "string" then kept.root else nil) or cx.cwd or ""
 		local state: State = {
 			cx = cx,
-			root = outermost(start),
+			root = root_of(start),
 			repos = {},
 			scanned = nil,
 			scanning = false,
@@ -977,7 +1005,7 @@ tern.block.define("log", {
 			scan(state)
 			poll(state)
 		else
-			state.problem = "No git repository at " .. (if start ~= "" then start else "this pane's folder")
+			state.problem = "Tern does not know this tab's folder. Open Commits from a tab that shows one."
 		end
 		return state
 	end,

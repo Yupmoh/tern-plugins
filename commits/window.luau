@@ -1,8 +1,10 @@
 --!strict
--- The window half: "Open all commits" focuses the Commits block already open in this session, or opens one in a
--- tab of its own. The block lists every repository under the tab's folder, so one per session is enough.
+-- The window half: "Open all commits" focuses the Commits block already open for the tab's folder, or opens one in a
+-- tab of its own. The block lists every repository under that folder, so one per folder is enough.
 -- "Commits settings" changes what the blocks read from kv (both halves share it); open blocks pick a change up on
 -- their next read.
+
+local root_of = require("./root")
 
 local KIND = "commits.log"
 local TITLE = "Commits"
@@ -149,8 +151,11 @@ tern.command({
 	title = "Open all commits",
 	icon = "git-commit",
 	run = function(cx: WindowCx)
+		local focused = cx.session:focused()
+		local from = if focused then cx.session:pane(focused) else nil
+		local root = root_of(if from then from.cwd or "" else "")
 		for _, pane in cx.session:panes() do
-			if string.sub(pane.title, 1, #TITLE) == TITLE then
+			if string.sub(pane.title, 1, #TITLE) == TITLE and (root == nil or root_of(pane.cwd or "") == root) then
 				cx.layout:focus(pane.pane)
 				return
 			end
