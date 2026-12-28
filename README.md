@@ -33,11 +33,13 @@ tern plugin install github.com/Yupmoh/tern-plugins/commits
 
 Add `--force` to update an installed copy.
 
+On Windows, CI and Commits need [Git for Windows](https://gitforwindows.org) in its default folder.
+
 ### CI
 
-**Open CI runs** in the palette opens it in a tab. It shows the GitHub repos under the tab's folder that have workflow runs (the repo you are in and every repo nested in it). **CI settings** in the palette picks a fixed list of `owner/name` instead, how often a running repo is polled, and whether finished runs toast.
+**Open CI runs** in the palette opens it in a tab. It shows the GitHub repos under the tab's folder that have workflow runs: the repo you are in and every repo nested in it, or every repo in a plain folder of clones. Among several repos, those you cannot push to and those GitHub no longer has under the cloned name are left out. **CI settings** in the palette picks a fixed list of `owner/name` instead, how often a running repo is polled, and whether finished runs toast.
 
-It signs in with the GitHub CLI (`gh auth login`). Live logs of running jobs also need Tern's browser signed in to github.com. Nothing is stored outside Tern.
+It signs in with the GitHub CLI (`gh auth login`). Live logs of running jobs also need macOS and Tern's browser signed in to github.com; elsewhere a job's log opens once it ends. Nothing is stored outside Tern.
 
 ### Commits
 

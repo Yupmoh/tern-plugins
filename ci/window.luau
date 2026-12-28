@@ -1,9 +1,11 @@
 --!strict
--- The window half: "Open CI runs" focuses the CI block already open in this session, or opens one in a tab of its
--- own, so the runs table and the selected run sit side by side at full width. Each open block polls GitHub, so one
--- per session is enough. "CI settings" changes what the blocks read from kv (both halves share it): the
+-- The window half: "Open CI runs" focuses the CI block already open for the tab's folder (any CI block when the
+-- settings list the repositories), or opens one in a tab of its own, so the runs table and the selected run sit side
+-- by side at full width. "CI settings" changes what the blocks read from kv (both halves share it): the
 -- repositories, how often they are polled and whether finished runs toast. Open blocks pick a change up on their
 -- next poll.
+
+local root_of = require("./root")
 
 local KIND = "ci.runs"
 local TITLE = "CI runs"
@@ -96,8 +98,11 @@ tern.command({
 	title = "Open CI runs",
 	icon = "rocket",
 	run = function(cx: WindowCx)
+		local focused = cx.session:focused()
+		local from = if focused then cx.session:pane(focused) else nil
+		local root = if repos_text() == "" then root_of(if from then from.cwd or "" else "") else nil
 		for _, pane in cx.session:panes() do
-			if string.sub(pane.title, 1, #TITLE) == TITLE then
+			if string.sub(pane.title, 1, #TITLE) == TITLE and (root == nil or root_of(pane.cwd or "") == root) then
 				cx.layout:focus(pane.pane)
 				return
 			end

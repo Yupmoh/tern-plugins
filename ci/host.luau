@@ -11,10 +11,12 @@
 -- f cycles the filter, r refreshes. In a log: Esc goes back, f follows the live step, r retries.
 
 local ui = tern.ui
+local root_of = require("./root")
 
 -- Settings, kept in kv and changed with the palette's "CI settings": `repos` is a list of "owner/name" (none: every
--- GitHub repository under the tab's folder that has workflow runs), `interval` the seconds between polls of a
--- repository with something running (default 10), and `notify` false stops the toasts for finished runs.
+-- GitHub repository under the tab's folder that has workflow runs, without other people's when there are several),
+-- `interval` the seconds between polls of a repository with something running (default 10), and `notify` false stops
+-- the toasts for finished runs.
 local DEFAULT_INTERVAL_S = 10
 local IDLE_S = 60
 -- How often the repositories under the tab's folder are looked for again, in seconds.
@@ -27,8 +29,18 @@ local LOG_LINES = 4000
 local LOG_TAIL_BYTES = 2 * 1024 * 1024
 local WIDE_COLS = 140
 local API = "https://api.github.com/"
-local GH = { "gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/home/linuxbrew/.linuxbrew/bin/gh", "/usr/bin/gh" }
+local WINDOWS = tern.runtime.os == "windows"
+local PROGRAM_FILES = tern.getenv("ProgramFiles") or "C:/Program Files"
+local GH = if WINDOWS
+	then { "gh", PROGRAM_FILES .. "/GitHub CLI/gh.exe" }
+	else { "gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/home/linuxbrew/.linuxbrew/bin/gh", "/usr/bin/gh" }
 local GH_ENV = { GH_PROMPT_DISABLED = "1", GH_NO_UPDATE_NOTIFIER = "1", NO_COLOR = "1" }
+-- Windows has no sh of its own: Git for Windows brings one, which puts git and find on PATH.
+local SH = if WINDOWS then PROGRAM_FILES .. "/Git/bin/sh.exe" else "/bin/sh"
+local SCAN_ENV: { [string]: string } = { GIT_OPTIONAL_LOCKS = "0" }
+if not WINDOWS then
+	SCAN_ENV.PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+end
 local FILTERS = { "all", "active", "failed" }
 local TITLE = "CI runs"
 local GITHUB = "https://github.com"
@@ -38,6 +50,7 @@ local LIVE_MAX_LINES = 20000
 local MAC_EPOCH = 978307200
 local SESSION_COOKIES = { "user_session", "__Host-user_session_same_site", "logged_in" }
 local SIGN_IN = "Tern's browser is not signed in to github.com"
+local NO_LIVE = "The log of a running job shows only on macOS. Go back (Esc) and open it again once the job ends, or use Open job."
 
 -- Ids of the nodes events come from; they follow the keys view() gives its nodes.
 local TABLE_ID = "main.runs.list.table"
@@ -138,6 +151,8 @@ type State = {
 	root: string?,
 	scanned: number?,
 	scanning: boolean,
+	-- Whether a repository the folder scan found is one the user can see and push to, once asked.
+	mine: { [string]: boolean },
 	-- The list setting last applied, to notice a change.
 	config: string?,
 }
@@ -362,7 +377,7 @@ end
 
 -- GETs `path` from the REST API with the ETag of its last answer; `done` gets the decoded body (the kept one on a
 -- 304, which costs no rate limit) or an error line.
-local function get(state: State, path: string, done: (body: any, err: string?) -> ())
+local function get(state: State, path: string, done: (body: any, err: string?, status: number?) -> ())
 	local headers: { [string]: string } = {
 		Authorization = "Bearer " .. (state.token or ""),
 		Accept = "application/vnd.github+json",
@@ -392,7 +407,7 @@ local function get(state: State, path: string, done: (body: any, err: string?) -
 			end
 			local ok, body = pcall(tern.json.decode, r.body)
 			local message = if ok and type(body) == "table" and type(body.message) == "string" then ": " .. body.message else ""
-			done(nil, "GitHub answered " .. r.status .. " for " .. path .. message)
+			done(nil, "GitHub answered " .. r.status .. " for " .. path .. message, r.status)
 			return
 		end
 		local ok, body = pcall(tern.json.decode, r.body)
@@ -617,30 +632,13 @@ local function sync_config(state: State)
 	end
 end
 
--- The outermost repository holding `dir`: nested clones and submodules belong to it.
-local function outermost(dir: string): string?
-	local found: string? = nil
-	local at = string.gsub(dir, "/+$", "")
-	while at ~= "" do
-		if tern.fs.exists(at .. "/.git") then
-			found = at
-		end
-		local parent = string.match(at, "^(.*)/[^/]*$")
-		if parent == nil or parent == at then
-			break
-		end
-		at = parent
-	end
-	return found
-end
-
--- Looks for the GitHub repositories under the tab's folder: the remote `origin` of the outermost repository holding
--- it and of every repository nested in that one (clones and submodules), then calls `done`.
+-- Looks for the GitHub repositories under the block's root: the remote `origin` of the root and of every repository
+-- nested in it (clones and submodules), then calls `done`.
 local function detect(state: State, done: () -> ())
 	local root = state.root
 	if not root then
 		state.scanned = os.time()
-		state.problem = "This tab's folder is not in a git repository. Pick repositories with CI settings in the palette."
+		state.problem = "Tern does not know this tab's folder. Pick repositories with CI settings in the palette."
 		state.cx:render()
 		return
 	end
@@ -651,8 +649,7 @@ local function detect(state: State, done: () -> ())
 	end
 	local script = "find \"$1\" -maxdepth 4 \\( " .. table.concat(prune, " -o ") .. " \\) -prune -o -name .git -print"
 		.. " | while IFS= read -r g; do git -C \"${g%/.git}\" remote get-url origin 2>/dev/null; done"
-	local env = { GIT_OPTIONAL_LOCKS = "0", PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
-	tern.process.run({ "/bin/sh", "-c", script, "sh", root }, { timeout_ms = 20000, env = env }, function(r: ProcessResult, _)
+	tern.process.run({ SH, "-c", script, "sh", root }, { timeout_ms = 20000, env = SCAN_ENV }, function(r: ProcessResult, _)
 		if not alive(state) then
 			return
 		end
@@ -666,7 +663,7 @@ local function detect(state: State, done: () -> ())
 			local owner, name = string.match(url, "github%.com[:/]+([%w%.%-_]+)/([%w%.%-_]+)")
 			if owner and name then
 				local repo = owner .. "/" .. (string.gsub(name, "%.git$", ""))
-				if not table.find(repos, repo) then
+				if state.mine[repo] ~= false and not table.find(repos, repo) then
 					table.insert(repos, repo)
 				end
 			end
@@ -677,7 +674,9 @@ local function detect(state: State, done: () -> ())
 			state.tab = "all"
 		end
 		if #repos == 0 then
-			state.problem = "No GitHub repository under " .. root .. ". Pick repositories with CI settings in the palette."
+			state.problem = (if r.timed_out
+				then "Looking for repositories under " .. root .. " took over 20 seconds"
+				else "No GitHub repository under " .. root) .. ". Pick repositories with CI settings in the palette."
 			state.cx:render()
 			return
 		end
@@ -685,11 +684,11 @@ local function detect(state: State, done: () -> ())
 	end)
 end
 
--- In a folder's repositories, keeps only those that have workflow runs, once they were asked.
-local function drop_empty(state: State)
+-- In a folder's repositories, keeps only the user's own that have workflow runs, once they were asked.
+local function drop_idle(state: State)
 	local kept: { string } = {}
 	for _, repo in state.repos do
-		if state.runs[repo] == nil or #state.runs[repo] > 0 then
+		if state.mine[repo] ~= false and (state.runs[repo] == nil or #state.runs[repo] > 0) then
 			table.insert(kept, repo)
 		end
 	end
@@ -698,7 +697,7 @@ local function drop_empty(state: State)
 		state.tab = "all"
 	end
 	if #kept == 0 and state.root then
-		state.problem = "No repository under " .. state.root .. " has workflow runs. Pick repositories with CI settings in the palette."
+		state.problem = "No repository of yours under " .. state.root .. " has workflow runs. Pick repositories with CI settings in the palette."
 	end
 end
 
@@ -773,7 +772,7 @@ local function refresh(state: State, manual: boolean)
 			end
 			prune(state)
 			if state.auto then
-				drop_empty(state)
+				drop_idle(state)
 			end
 			refilter(state)
 			state.cx:render()
@@ -783,26 +782,54 @@ local function refresh(state: State, manual: boolean)
 		finish()
 		return
 	end
+	local function answered()
+		pending -= 1
+		if pending == 0 then
+			finish()
+		end
+	end
+	local several = #state.repos > 1
 	for _, repo in due do
-		get(state, "repos/" .. repo .. "/actions/runs?per_page=" .. PER_PAGE, function(body, err)
-			if type(body) == "table" and type(body.workflow_runs) == "table" then
-				local runs: { Run } = {}
-				for _, r in body.workflow_runs do
-					local run = parse_run(r, repo)
-					if run then
-						table.insert(runs, run)
-						announce(state, run)
-					end
+		get(state, "repos/" .. repo .. "/actions/runs?per_page=" .. PER_PAGE, function(body, err, status)
+			if type(body) ~= "table" or type(body.workflow_runs) ~= "table" then
+				if status == 404 and state.auto and several then
+					-- An old clone: GitHub has no such repository for this user, or has it under another name.
+					state.mine[repo] = false
+				else
+					failure = err or ("GitHub sent no runs for " .. repo)
+				end
+				answered()
+				return
+			end
+			local runs: { Run } = {}
+			for _, r in body.workflow_runs do
+				local run = parse_run(r, repo)
+				if run then
+					table.insert(runs, run)
+				end
+			end
+			local function keep()
+				for _, run in runs do
+					announce(state, run)
 				end
 				state.runs[repo] = runs
 				state.polled[repo] = os.time()
-			else
-				failure = err or ("GitHub sent no runs for " .. repo)
+				answered()
 			end
-			pending -= 1
-			if pending == 0 then
-				finish()
+			if not state.auto or not several or #runs == 0 or state.mine[repo] ~= nil then
+				keep()
+				return
 			end
+			-- A folder of clones also holds other people's projects, whose runs would bury the user's own.
+			get(state, "repos/" .. repo, function(about, _)
+				local can = if type(about) == "table" then about.permissions else nil
+				state.mine[repo] = not (type(can) == "table" and can.push == false)
+				if state.mine[repo] then
+					keep()
+				else
+					answered()
+				end
+			end)
 		end)
 	end
 	state.cx:render()
@@ -942,7 +969,7 @@ end
 -- WebKit's store each time a log opens, so signing in again in a Tern browser block is all a renewal takes.
 local function browser_cookie(): string?
 	local home = tern.getenv("HOME")
-	if tern.runtime.os ~= "macos" or not home then
+	if not home then
 		return nil
 	end
 	local root = home .. "/Library/WebKit/so.stencil.tern/WebsiteDataStore"
@@ -977,6 +1004,10 @@ end
 -- GETs a github.com path with the sign-in of Tern's browser. `done` gets the body, or an error and whether it is a
 -- sign-in problem.
 local function web(state: State, path: string, accept: string, done: (body: string?, err: string?, auth: boolean) -> ())
+	if tern.runtime.os ~= "macos" then
+		done(nil, NO_LIVE, false)
+		return
+	end
 	local cookie = state.cookie or browser_cookie()
 	state.cookie = cookie
 	if not cookie then
@@ -1422,7 +1453,7 @@ local function nav(state: State): Node
 	for _, repo in state.repos do
 		table.insert(items, { id = repo, label = label(short(repo), going(state, repo)) })
 	end
-	return ui.node("tabs", { key = "nav", active = state.tab, items = items })
+	return ui.node("tabs", { key = "nav", role = "ci.nav", active = state.tab, items = items })
 end
 
 -- Steps done and counted in the jobs of `run` (skipped steps left out), or nil before its jobs load.
@@ -1838,9 +1869,10 @@ tern.block.define("runs", {
 			timer = nil,
 			args = args,
 			auto = false,
-			root = outermost(cx.cwd or ""),
+			root = root_of(cx.cwd or ""),
 			scanned = nil,
 			scanning = false,
+			mine = {},
 			config = nil,
 		}
 		running[cx.pane] = state

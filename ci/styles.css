@@ -1,0 +1,2 @@
+/* Tern's tab strip cuts off the tabs that don't fit; a folder of clones can have more repositories than one line holds. */
+.sf-tabs[data-role="ci.nav"] { flex-wrap: wrap; }
